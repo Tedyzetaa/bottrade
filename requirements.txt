@@ -1,0 +1,31 @@
+# Core trading dependencies
+python-binance>=1.0.19
+pandas>=2.0.3
+numpy>=1.24.3
+matplotlib>=3.7.2
+
+# Async/Web
+aiohttp>=3.8.5
+
+# Technical Analysis
+ta-lib>=0.4.28
+ta>=0.10.2
+
+# Configuration
+python-dotenv>=1.0.0
+pyyaml>=6.0
+
+# Logging
+colorlog>=6.7.0
+
+# Testing
+pytest>=7.4.0
+pytest-asyncio>=0.21.0
+
+# Data Analysis (opcional)
+scikit-learn>=1.3.0
+
+# UI (já vem com Python)
+# tkinter é padrão no Python
+
+# Removemos tensorflow para evitar conflitos

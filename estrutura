@@ -1,0 +1,26 @@
+smart_crypto_bot/
+├── 📊 core/
+│   ├── __init__.py
+│   ├── config.py              # Configurações centralizadas
+│   ├── binance_client.py      # Cliente Binance otimizado
+│   ├── trading_engine.py      # Motor de trading principal
+│   ├── risk_manager.py        # Gerenciamento de risco avançado
+│   └── strategy_quant.py      # Estratégia quantitativa
+├── 📈 data/
+│   ├── data_fetcher.py        # Coleta dados em tempo real
+│   ├── technical_analysis.py  # Análise técnica quantitativa
+│   └── market_analyzer.py     # Análise de mercado
+├── 🎮 interface/
+│   ├── modern_interface.py    # Interface principal
+│   ├── dashboard.py           # Dashboard quantitativo
+│   └── widgets/               # Componentes UI/UX
+├── 🔧 utils/
+│   ├── logger.py              # Sistema de logging avançado
+│   ├── helpers.py             # Funções auxiliares
+│   └── validators.py          # Validações
+├── 📊 tests/
+│   ├── test_strategy.py
+│   └── test_integration.py
+├── 📄 requirements.txt
+├── 📄 .env.example
+└── 📄 main.py

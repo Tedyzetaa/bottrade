@@ -43,8 +43,8 @@ class QuantumDogeStrategy:
                     STOP_LOSS_ATR_MULTIPLIER = 1.5
                     TAKE_PROFIT_ATR_MULTIPLIER = 2.0
                     MAX_POSITION_PERCENT = 0.7
-                    MIN_QTY = 10
-                    MAX_DAILY_TRADES = 10
+                    MIN_QTY = 100  # ✅ Aproximadamente $1 (considerando DOGE ~$0.01)
+#                     MAX_DAILY_TRADES = 10  # ✅ REMOVIDO: Sem limite de trades
                     MAX_DAILY_LOSS_PERCENT = 0.15
                     DEBUG_MODE = False
                     MULTI_TIMEFRAME_CONFIRMATIONS = False
@@ -104,43 +104,52 @@ class QuantumDogeStrategy:
         self.recent_performance = []
         
         # Twitter Sentiment Integration
+        self.twitter_monitor = None
+        self.sentiment_analyzer = None
         try:
             from data.twitter_monitor import TwitterMonitor
             from core.factor_optimizer import TwitterSentimentAnalyzer
-
+        
             self.twitter_monitor = TwitterMonitor(self.config)
             self.sentiment_analyzer = TwitterSentimentAnalyzer(self.twitter_monitor)
-
+        
             # Iniciar monitoramento em uma thread separada para evitar problemas com asyncio
-            self.start_twitter_monitor_in_thread()
-
+            self.start_twitter_monitor_in_thread()  # ✅ Nome correto
+        
             logger.info("✅ Twitter Sentiment Monitor integrado")
         except ImportError as e:
             logger.warning(f"Twitter Monitor não disponível: {e}")
-            self.twitter_monitor = None
-            self.sentiment_analyzer = None
+        except Exception as e:
+            logger.error(f"❌ Falha ao inicializar o Twitter Monitor: {e}")
 
         logger.info("🚀 Quantum Doge Strategy inicializada com fatores dinâmicos")
-        logger.info(f"📊 Pesos iniciais: {self.current_weights}")
+        logger.info(f"📊 Pesos iniciais: {json.dumps(self.current_weights, indent=2)}")
 
     def start_twitter_monitor_in_thread(self):
-        """Inicia o monitor do Twitter em uma thread separada"""
+        """Inicia o monitor do Twitter em uma thread separada de forma segura"""
         if self.twitter_monitor:
             import threading
             import asyncio
-
-            def run_monitor():
-                """Função para rodar o monitor em thread separada"""
+            
+            def run_twitter_monitor():
+                """Função wrapper para executar o monitoramento"""
                 try:
+                    # Criar novo loop de eventos para esta thread
                     loop = asyncio.new_event_loop()
                     asyncio.set_event_loop(loop)
-                    loop.run_until_complete(self.twitter_monitor.continuous_monitoring())
+                    
+                    # Iniciar monitoramento contínuo
+                    loop.run_until_complete(
+                        self.twitter_monitor.continuous_monitoring()
+                    )
                 except Exception as e:
-                    logger.error(f"❌ Erro no monitor do Twitter: {e}")
-
-            monitor_thread = threading.Thread(target=run_monitor, daemon=True, name="TwitterMonitor")
-            monitor_thread.start()
-            logger.info("✅ Thread do Twitter Monitor iniciada")
+                    logger.error(f"❌ Twitter Monitor thread falhou: {e}")
+                    self.twitter_monitor = None
+            
+            # Iniciar thread em background
+            twitter_thread = threading.Thread(target=run_twitter_monitor, daemon=True, name="TwitterMonitorThread")
+            twitter_thread.start()
+            logger.info("✅ Thread do Twitter Monitor iniciada (segura)")
 
     def _get_cached_analysis(self, symbol: str, timeframe: str) -> Optional[pd.DataFrame]:
         """Obtém análise do cache se disponível"""
@@ -535,6 +544,10 @@ class QuantumDogeStrategy:
                             logger.warning(f"   📊 Score: {sentiment_score:.3f}")
                             logger.warning(f"   ⚖️ Peso ajustado: {sentiment_weight:.3f}")
                             
+                except KeyError as e:
+                    logger.warning(f"⚠️ Chave não encontrada nos dados de sentimento do Twitter: {e}. Ignorando fator de sentimento.")
+                except AttributeError as e:
+                    logger.warning(f"⚠️ Dados de sentimento do Twitter inválidos: {e}. Ignorando fator de sentimento.")
                 except Exception as e:
                     logger.error(f"❌ Erro no fator de sentimento: {e}")
             
@@ -717,7 +730,18 @@ class QuantumDogeStrategy:
                     logger.debug(f"💰 Ajuste por VaR: {risk_adjustment:.2f} (VaR: {var_95:.2%})")
         
         # Calcular quantidade
+        # Calcular quantidade
         quantity = adjusted_capital / current_price
+        
+        # ✅ GARANTIR MÍNIMO DE $1
+        min_usd_value = 1.0  # Valor mínimo em USD
+        min_qty_by_value = min_usd_value / current_price
+        
+        # Usar o maior entre o mínimo configurado e o mínimo por valor
+        min_qty = max(self.config.MIN_QTY, min_qty_by_value)
+        
+        # Arredondar para o step size
+        quantity = max(quantity, min_qty)
         
         # Ajustar para o lote mínimo
         min_qty = self.config.MIN_QTY
@@ -783,10 +807,10 @@ class QuantumDogeStrategy:
     
     def should_stop_trading(self) -> bool:
         """Verifica se deve parar de tradear baseado em limites"""
-        # Limite diário de trades
-        if self.daily_trades >= self.config.MAX_DAILY_TRADES:
-            logger.warning("⚠️ Limite diário de trades atingido")
-            return True
+        # ✅ REMOVIDO: Limite diário de trades (não há mais limite)
+        # if self.daily_trades >= self.config.MAX_DAILY_TRADES:
+        #     logger.warning("⚠️ Limite diário de trades atingido")
+        #     return True
         
         # Limite de perda diária
         max_daily_loss = self.config.INITIAL_CAPITAL * self.config.MAX_DAILY_LOSS_PERCENT
@@ -806,22 +830,102 @@ class QuantumDogeStrategy:
             return True
         
         return False
-    
-    def reset_daily_stats(self):
-        """Reseta estatísticas diárias"""
-        self.daily_trades = 0
-        self.daily_pnl = 0.0
-        logger.info("🔄 Estatísticas diárias resetadas")
-    
     def get_strategy_metrics(self) -> Dict[str, Any]:
-        """Retorna métricas da estratégia"""
-        return {
-            'total_signals': self.total_signals,
-            'valid_signals': self.valid_signals,
-            'daily_trades': self.daily_trades,
-            'daily_pnl': self.daily_pnl,
-            'consecutive_losses': self.consecutive_losses,
-            'recent_win_rate': self.calculate_recent_win_rate(),
-            'current_weights': self.current_weights,
-            'signal_efficiency': self.valid_signals / self.total_signals if self.total_signals > 0 else 0
-        }
+        """
+        Retorna métricas da estratégia para a interface gráfica
+        Método necessário para integração com trading_engine.py e modern_interface.py
+        
+        Returns:
+            Dict[str, Any]: Dicionário com métricas da estratégia
+        """
+        try:
+            # Calcular eficiência de sinais
+            signal_efficiency = 0
+            if self.total_signals > 0:
+                signal_efficiency = self.valid_signals / self.total_signals
+            
+            # Coletar métricas de Twitter se disponível
+            twitter_metrics = {}
+            if hasattr(self, 'twitter_monitor') and self.twitter_monitor:
+                try:
+                    twitter_metrics = {
+                        'twitter_active': True,
+                        'recent_tweets': getattr(self.twitter_monitor, 'recent_tweets_count', 0),
+                        'sentiment_score': getattr(self.twitter_monitor, 'current_sentiment_score', 0.5)
+                    }
+                except:
+                    twitter_metrics = {'twitter_active': False}
+            
+            # Coletar métricas de otimização se disponível
+            optimizer_metrics = {}
+            if hasattr(self, 'factor_optimizer') and self.factor_optimizer:
+                try:
+                    optimizer_metrics = {
+                        'optimizer_active': True,
+                        'optimization_count': getattr(self.factor_optimizer, 'optimization_count', 0),
+                        'last_optimization': getattr(self.factor_optimizer, 'last_optimization_time', None)
+                    }
+                except:
+                    optimizer_metrics = {'optimizer_active': False}
+            
+            # Métricas principais
+            metrics = {
+                # Contadores básicos
+                'total_signals': self.total_signals,
+                'valid_signals': self.valid_signals,
+                'daily_trades': self.daily_trades,
+                'daily_pnl': self.daily_pnl,
+                'consecutive_losses': self.consecutive_losses,
+                
+                # Métricas calculadas
+                'recent_win_rate': self.calculate_recent_win_rate(),
+                'current_weights': self.current_weights,
+                'signal_efficiency': signal_efficiency,
+                
+                # Status da estratégia
+                'last_signal': self.last_signal,
+                'strategy_active': True,
+                'should_stop': self.should_stop_trading(),
+                
+                # Performance histórica
+                'total_trades': len(self.trade_history) if hasattr(self, 'trade_history') else 0,
+                'recent_performance_count': len(self.recent_performance) if hasattr(self, 'recent_performance') else 0,
+                
+                # Cache status
+                'cache_size': len(self.analysis_cache) if hasattr(self, 'analysis_cache') else 0,
+                
+                # Multi-timeframe
+                'multi_timeframe_signals': len(self.multi_timeframe_signals) if hasattr(self, 'multi_timeframe_signals') else 0,
+                
+                # Integrações
+                'twitter_integration': hasattr(self, 'twitter_monitor') and self.twitter_monitor is not None,
+                'advanced_factors': hasattr(self, 'advanced_factors') and self.advanced_factors is not None,
+                'factor_optimizer': hasattr(self, 'factor_optimizer') and self.factor_optimizer is not None,
+                
+                # Métricas específicas
+                **twitter_metrics,
+                **optimizer_metrics
+            }
+            
+            # Log para debug (apenas se DEBUG_MODE ativo)
+            if hasattr(self, 'config') and getattr(self.config, 'DEBUG_MODE', False):
+                import json
+                print(f"📊 Métricas da estratégia coletadas: {json.dumps(metrics, indent=2, default=str)}")
+            
+            return metrics
+            
+        except Exception as e:
+            print(f"❌ Erro ao coletar métricas da estratégia: {e}")
+            import traceback
+            traceback.print_exc()
+            
+            # Retornar métricas mínimas em caso de erro
+            return {
+                'error': str(e),
+                'total_signals': getattr(self, 'total_signals', 0),
+                'valid_signals': getattr(self, 'valid_signals', 0),
+                'daily_trades': getattr(self, 'daily_trades', 0),
+                'daily_pnl': getattr(self, 'daily_pnl', 0.0),
+                'consecutive_losses': getattr(self, 'consecutive_losses', 0),
+                'strategy_active': False
+            }

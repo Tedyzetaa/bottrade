@@ -61,7 +61,7 @@ class RiskManager:
         try:
             # Usar risco padrão se não especificado
             if risk_per_trade is None:
-                risk_per_trade = self.config.RISK_PER_TRADE_PERCENT / Decimal('100')
+                risk_per_trade = Decimal(str(self.config.RISK_PER_TRADE_PERCENT)) / Decimal('100')
             
             # Calcular risco por unidade
             if entry_price <= Decimal('0') or stop_loss <= Decimal('0'):
@@ -356,7 +356,7 @@ class RiskManager:
             Tuple[bool, str]: (pode_trade, motivo)
         """
         # Limite diário de trades
-        if daily_trades >= self.config.MAX_DAILY_TRADES:
+        if self.config.MAX_DAILY_TRADES > 0 and daily_trades >= self.config.MAX_DAILY_TRADES:
             return False, f"Limite diario de trades atingido: {daily_trades}/{self.config.MAX_DAILY_TRADES}"
         
         # Limite de perdas consecutivas

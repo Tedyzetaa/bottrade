@@ -26,10 +26,10 @@ class TradingEngine:
         # Carregar configuração
         self.config = TradingConfig()
         
-        # Parâmetros básicos
+        # Parâmetros básicos - Converter para Decimal
         self.symbol = symbol or self.config.SYMBOL
-        self.initial_capital = initial_capital or self.config.INITIAL_CAPITAL
-        self.current_capital = self.initial_capital
+        self.initial_capital = initial_capital or Decimal(str(self.config.INITIAL_CAPITAL))
+        self.current_capital = Decimal(str(self.initial_capital)) # Garante que é uma cópia Decimal
         self.testnet_mode = self.config.TESTNET_MODE
         
         # Estado da posição
@@ -140,13 +140,11 @@ class TradingEngine:
             # Análise técnica
             analysis_result = await self.analyze_market(klines)
             
-            if analysis_result['signal'] != 'HOLD':
+            # Apenas abrir posição se não houver uma aberta
+            if not self.position_opened and analysis_result['signal'] == 'BUY':
                 logger.info(f"🎯 Sinal detectado: {analysis_result['signal']}")
                 logger.info(f"📊 Score: {analysis_result['score']:.2f}")
-                
-                # Verificar se score atinge threshold
-                if analysis_result['score'] >= self.config.ENTRY_SCORE_THRESHOLD:
-                    await self.execute_trade_signal(analysis_result)
+                await self.execute_trade_signal(analysis_result)
             
         except Exception as e:
             logger.error(f"❌ Erro na análise: {e}")
@@ -251,11 +249,9 @@ class TradingEngine:
             quantity = position_info['quantity']
             
             # Verificar quantidade mínima
-            symbol_info = self.config.get_symbol_info()
-            min_qty = symbol_info['min_qty']
-            
-            if quantity < min_qty:
-                logger.warning(f"⚠️ Quantidade abaixo do mínimo: {quantity} < {min_qty}")
+            min_qty_valid, min_qty_reason = self.validate_min_quantity(quantity, price)
+            if not min_qty_valid:
+                logger.warning(f"⚠️ Trade cancelado: {min_qty_reason}")
                 return
             
             # Executar ordem
@@ -265,7 +261,8 @@ class TradingEngine:
                 symbol=self.symbol,
                 side=side,
                 quantity=quantity,
-                price=price
+                price=price,
+                order_type='MARKET' # Usar MARKET para garantir execução
             )
             
             if order_result and order_result.get('status') == 'FILLED':
@@ -273,7 +270,7 @@ class TradingEngine:
                 self.position_opened = True
                 self.position_side = side
                 self.entry_price = price
-                self.position_size = quantity
+                self.position_size = Decimal(str(order_result.get('executedQty', quantity)))
                 self.highest_price = price
                 self.lowest_price = price
                 
@@ -340,6 +337,28 @@ class TradingEngine:
         except Exception as e:
             logger.error(f"❌ Erro na execução do trade: {e}")
     
+    def validate_min_quantity(self, quantity: Decimal, price: Decimal) -> (bool, str):
+        """Valida se a quantidade atende aos mínimos da exchange."""
+        symbol_info = self.config.get_symbol_info()
+        min_qty = Decimal(str(symbol_info['min_qty']))
+        min_notional = Decimal(str(symbol_info['min_notional']))
+
+        # 1. Validar quantidade mínima
+        if quantity < min_qty:
+            return False, f"Quantidade ({quantity}) abaixo do mínimo permitido ({min_qty})"
+
+        # 2. Validar valor nocional mínimo (preço * quantidade)
+        notional_value = quantity * price
+        if notional_value < min_notional:
+            return False, f"Valor nocional (${notional_value:.2f}) abaixo do mínimo permitido (${min_notional:.2f})"
+
+        # 3. Arredondar para step size
+        step_size = Decimal(str(symbol_info['step_size']))
+        if step_size > Decimal('0'):
+            # Usar divisão Decimal com Decimal
+            quantity = (quantity // step_size) * step_size
+        return True, ""
+
     async def set_protection_orders(self):
         """Configura ordens de stop loss e take profit"""
         if not self.position_opened:
@@ -484,9 +503,9 @@ class TradingEngine:
                 
                 # Atualizar estatísticas
                 if pnl > Decimal('0'):
-                    self.winning_trades += 1
+                    self.winning_trades += 1 # Parcial conta como trade? Decisão de design.
                 else:
-                    self.losing_trades += 1
+                    self.losing_trades += 1 # Parcial conta como trade?
                 
                 logger.info(f"✅ Saída parcial: {quantity} {self.symbol} - Razão: {reason}")
                 logger.info(f"💰 P&L parcial: ${pnl:.6f}")
@@ -494,9 +513,7 @@ class TradingEngine:
                 # Se toda a posição foi fechada
                 if self.position_size <= Decimal('0'):
                     self.position_opened = False
-                    self.position_side = None
-                    self.partial_exit_levels = []
-                    self.partial_exit_completed = []
+                    self.reset_position_state()
                 
                 # Atualizar risco
                 self.risk_manager.update_trade_result({
@@ -575,10 +592,17 @@ class TradingEngine:
                 symbol=self.symbol,
                 side=close_side,
                 quantity=self.position_size,
-                price=exit_price
+                order_type='MARKET'
             )
             
             if order_result and order_result.get('status') == 'FILLED':
+                # Usar o preço real de execução da ordem
+                if 'cummulativeQuoteQty' in order_result and 'executedQty' in order_result:
+                    cummulative_quote_qty = Decimal(order_result['cummulativeQuoteQty'])
+                    executed_qty = Decimal(order_result['executedQty'])
+                    if executed_qty > 0:
+                        exit_price = cummulative_quote_qty / executed_qty
+
                 # Calcular resultado
                 if self.position_side == 'BUY':
                     pnl = (exit_price - self.entry_price) * self.position_size
@@ -598,17 +622,7 @@ class TradingEngine:
                     self.consecutive_losses += 1
                 
                 # Resetar posição
-                self.position_opened = False
-                self.position_side = None
-                self.entry_price = Decimal('0')
-                self.position_size = Decimal('0')
-                self.stop_loss = Decimal('0')
-                self.take_profit = Decimal('0')
-                self.trailing_stop = Decimal('0')
-                self.highest_price = Decimal('0')
-                self.lowest_price = Decimal('0')
-                self.partial_exit_levels = []
-                self.partial_exit_completed = []
+                self.reset_position_state()
                 
                 # Atualizar estratégia
                 if self.strategy:
@@ -653,34 +667,74 @@ class TradingEngine:
             logger.error(f"❌ Erro ao fechar posição: {e}")
             return False
     
+    def reset_position_state(self):
+        """Reseta todos os atributos relacionados a uma posição."""
+        self.position_opened = False
+        self.position_side = None
+        self.entry_price = Decimal('0')
+        self.position_size = Decimal('0')
+        self.stop_loss = Decimal('0')
+        self.take_profit = Decimal('0')
+        self.trailing_stop = Decimal('0')
+        self.highest_price = Decimal('0')
+        self.lowest_price = Decimal('0')
+        self.partial_exit_levels = []
+        self.partial_exit_completed = []
+        logger.info("🔄 Estado da posição resetado.")
+
     async def emergency_sell_all(self):
-        """Venda de emergência - fecha tudo imediatamente"""
-        logger.warning("🚨 INICIANDO VENDA DE EMERGÊNCIA!")
-        
-        if not self.position_opened:
-            logger.info("✅ Nenhuma posição para vender")
-            return True
-        
+        """Fecha todas as posições imediatamente - versão do TradingEngine"""
         try:
-            # Cancelar todas as ordens pendentes
-            await self.client.cancel_all_orders(self.symbol)
+            logger.warning("🚨 EXECUTANDO VENDA DE EMERGÊNCIA NO TRADING ENGINE...")
             
-            # Fechar posição
-            success = await self.close_position("EMERGENCY")
+            if not self.position_opened:
+                logger.info("✅ Nenhuma posição aberta para venda de emergência")
+                return True
+            
+            # Cancelar todas as ordens pendentes primeiro
+            try:
+                await self.client.cancel_all_orders(self.symbol)
+                logger.info("🚫 Ordens pendentes canceladas")
+            except Exception as e:
+                logger.error(f"⚠️ Erro ao cancelar ordens: {e}")
+            
+            # Fechar posição atual
+            success = await self.close_position("EMERGENCY_SELL")
             
             if success:
-                logger.warning("✅ Venda de emergência concluída!")
+                logger.info("✅ Venda de emergência concluída com sucesso!")
+                
+                # Ativar cooldown após emergência
+                self.emergency_stop = True
+                
+                # Enviar notificação para interface
+                await self.update_queue.put({
+                    'type': 'emergency_sell',
+                    'data': {
+                        'timestamp': datetime.now().isoformat(),
+                        'reason': 'USER_TRIGGERED',
+                        'success': True
+                    }
+                })
+                
+                return True
             else:
-                logger.error("❌ Falha na venda de emergência!")
-            
-            # Ativar stop de emergência
-            self.emergency_stop = True
-            self.auto_trading = False
-            
-            return success
-            
+                logger.error("❌ Falha na venda de emergência")
+                return False
+                
         except Exception as e:
             logger.error(f"❌ Erro crítico na venda de emergência: {e}")
+            
+            # Tentar fechamento via API direta como último recurso
+            try:
+                if self.client and hasattr(self.client, 'emergency_close_position'):
+                    result = await self.client.emergency_close_position(self.symbol)
+                    if result:
+                        logger.warning("⚠️ Posição fechada via API direta (último recurso)")
+                        return True
+            except Exception as api_error:
+                logger.error(f"❌ Falha até no último recurso: {api_error}")
+            
             return False
     
     def get_portfolio_info(self) -> Dict[str, Any]:
@@ -739,26 +793,40 @@ class TradingEngine:
         return True
     
     async def main_loop(self):
-        """Loop principal do trading engine"""
-        while self.running:
-            try:
-                # Executar análise se trading automático ativo
-                if self.auto_trading and not self.emergency_stop:
-                    await self.analyze_and_trade()
+        """Loop principal do trading engine - VERSÃO CORRIGIDA"""
+        try:
+            logger.info("🔄 Loop principal iniciado")
+            
+            while self.running:
+                try:
+                    # Executar análise se trading automático ativo
+                    if self.auto_trading and not self.emergency_stop:
+                        await self.analyze_and_trade()
+                    
+                    # Monitorar posição aberta
+                    if self.position_opened:
+                        await self.monitor_position()
+                    
+                    # Processar mensagens da fila
+                    await self.process_queue_messages()
+                    
+                    # Aguardar próximo ciclo com timeout controlado
+                    await asyncio.wait_for(asyncio.sleep(5), timeout=10)
+                    
+                except asyncio.TimeoutError:
+                    logger.warning("⚠️ Timeout no loop principal, continuando...")
+                    continue
+                except asyncio.CancelledError:
+                    logger.info("🔌 Loop principal cancelado normalmente")
+                    break
+                except Exception as e:
+                    logger.error(f"❌ Erro no loop principal: {e}")
+                    await asyncio.sleep(10)
                 
-                # Monitorar posição aberta
-                if self.position_opened:
-                    await self.monitor_position()
-                
-                # Processar mensagens da fila
-                await self.process_queue_messages()
-                
-                # Aguardar próximo ciclo
-                await asyncio.sleep(5)  # 5 segundos
-                
-            except Exception as e:
-                logger.error(f"❌ Erro no loop principal: {e}")
-                await asyncio.sleep(10)
+        except Exception as e:
+            logger.error(f"❌ Erro fatal no loop principal: {e}")
+        finally:
+            logger.info("🛑 Loop principal finalizado")
     
     async def process_queue_messages(self):
         """Processa mensagens da fila de atualização"""
@@ -770,13 +838,47 @@ class TradingEngine:
         except Exception as e:
             logger.error(f"❌ Erro ao processar fila: {e}")
     
-    def stop(self):
-        """Para o motor de trading"""
-        self.running = False
-        self.auto_trading = False
-        logger.info("🛑 Trading Engine parado")
+    async def stop(self):
+        """Para o motor de trading de forma segura"""
+        try:
+            self.running = False
+            self.auto_trading = False
+            
+            logger.info("🛑 Parando Trading Engine...")
+            
+            # Limpar tasks pendentes
+            await self.cleanup_tasks()
+            
+            # Fechar cliente
+            if hasattr(self.client, 'close'):
+                await self.client.close()
+            
+            logger.info("✅ Trading Engine parado com sucesso")
+            
+        except Exception as e:
+            logger.error(f"❌ Erro ao parar Trading Engine: {e}")
     
     def cleanup(self):
         """Limpeza antes de encerrar"""
         self.stop()
         logger.info("🧹 Trading Engine limpo")
+
+    async def cleanup_tasks(self):
+        """Limpeza segura de todas as tasks asyncio"""
+        try:
+            # Cancelar todas as tasks pendentes
+            tasks = [t for t in asyncio.all_tasks() 
+                    if t is not asyncio.current_task()]
+            
+            if tasks:
+                logger.info(f"🔌 Cancelando {len(tasks)} tasks pendentes...")
+                for task in tasks:
+                    task.cancel()
+                
+                # Aguardar tasks serem canceladas
+                await asyncio.gather(*tasks, return_exceptions=True)
+                
+            logger.info("✅ Todas as tasks limpas")
+            
+        except Exception as e:
+            logger.error(f"❌ Erro na limpeza de tasks: {e}")

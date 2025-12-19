@@ -1,24 +1,36 @@
 """
 INTERFACE MODERNA DE TRADING - Interface gráfica principal
 """
+import asyncio
+import io
+import json
+import logging
+import os
+import queue
+import sys
+import threading
+import time
 import tkinter as tk
+import warnings
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta
 from tkinter import ttk, messagebox
+
+# Ignorar warnings comuns de layout do matplotlib e outros
+warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+
+# Configurar matplotlib para evitar warnings de layout e garantir backend correto
+import matplotlib
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
-import pandas as pd
-import numpy as np
-from datetime import datetime, timedelta
-import threading
-import queue
-import time
-import sys
-import io
-from contextlib import redirect_stdout
-import logging
-import asyncio
-import json
+
+matplotlib.use('TkAgg')
+matplotlib.rcParams['figure.autolayout'] = True
 
 # Importações CORRIGIDAS - usando caminhos relativos corretos
 from core.config import TradingConfig
@@ -45,6 +57,29 @@ class ConsoleRedirector(io.StringIO):
         
     def flush(self):
         pass
+
+class AsyncioThread(threading.Thread):
+    """Thread para gerenciar um loop de eventos asyncio dedicado."""
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.loop = asyncio.new_event_loop()
+
+    def run(self):
+        """Executa o loop de eventos."""
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    def run_coroutine(self, coro):
+        """Executa uma corrotina de forma segura na thread do loop."""
+        return asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+    def stop(self):
+        """Para o loop de eventos de forma segura."""
+        # Submete uma chamada para parar o loop
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        # Espera a thread terminar
+        self.join(timeout=5)
+
 
 class TradingThread(threading.Thread):
     """Thread separada para operações de trading"""
@@ -104,15 +139,25 @@ class TradingThread(threading.Thread):
                 self.loop.close()
     
     def stop(self):
-        """Para a thread de trading"""
+        """Para a thread de trading de forma segura"""
         self.running = False
+        self.update_queue.put(('status', 'Thread de trading parando...'))
+        
+        # Parar trading engine de forma assíncrona
         if hasattr(self.trading_engine, 'stop'):
             try:
                 if self.loop and not self.loop.is_closed():
-                    self.loop.run_until_complete(self.trading_engine.stop())
-            except:
-                pass
-        self.update_queue.put(('status', 'Thread de trading parando...'))
+                    # Executar stop do trading engine no loop correto
+                    future = asyncio.run_coroutine_threadsafe(
+                        self.trading_engine.stop(), 
+                        self.loop
+                    )
+                    future.result(timeout=10)  # Timeout de 10 segundos
+                    
+                    # Parar o loop de eventos
+                    self.loop.call_soon_threadsafe(self.loop.stop)
+            except Exception as e:
+                print(f"⚠️  Erro ao parar trading engine: {e}")
 
 class QuantumTradingInterface:
     """Interface gráfica moderna para trading"""
@@ -146,6 +191,9 @@ class QuantumTradingInterface:
         # Fila para comunicação entre threads
         self.update_queue = queue.Queue()
         
+        # Thread para tarefas asyncio
+        self.asyncio_thread = None
+        
         # Thread de trading (iniciada posteriormente)
         self.trading_thread = None
         
@@ -156,10 +204,10 @@ class QuantumTradingInterface:
         
         # Configurar UI
         self.setup_modern_ui()
-        self.setup_console_redirect()
         
         # Iniciar threads
         self.start_threads()
+        self.setup_console_redirect() # Mover para depois de iniciar as threads
         
         # Iniciar processamento de updates
         self.process_updates()
@@ -174,6 +222,10 @@ class QuantumTradingInterface:
     
     def start_threads(self):
         """Inicia todas as threads necessárias"""
+        # Thread para o loop asyncio
+        self.asyncio_thread = AsyncioThread()
+        self.asyncio_thread.start()
+        
         # Thread de trading
         self.trading_thread = TradingThread(
             self.trading_engine, 
@@ -494,6 +546,8 @@ class QuantumTradingInterface:
         
         # Redirecionar stdout
         self.redirector = ConsoleRedirector(self.console_output, self.update_queue)
+        # Armazenar o stdout original antes de redirecionar
+        self._original_stdout = sys.stdout
         sys.stdout = self.redirector
     
     def apply_colors(self, line, start_index="end-2l"):
@@ -876,24 +930,37 @@ class QuantumTradingInterface:
         except Exception as e:
             logger.error(f"Erro ao atualizar console: {e}")
     
+    def validate_emergency_button(self):
+        """Valida estado do botão de emergência"""
+        if hasattr(self.trading_engine, 'position_opened') and self.trading_engine.position_opened:
+            self.emergency_btn.config(state=tk.NORMAL, bg='#ff0000')
+        else:
+            self.emergency_btn.config(state=tk.DISABLED, bg='#555555')
+    
     def update_data_and_chart(self):
         """Atualiza dados e gráfico periodicamente"""
         try:
             # Obter klines para o gráfico
             klines = []
-            if hasattr(self.data_fetcher, 'get_klines'):
-                klines = self.data_fetcher.get_klines(self.config.SYMBOL, '1m', 100)
-            elif hasattr(self.data_fetcher, 'fetch_ohlcv'):
-                # Tentar método assíncrono
-                import asyncio
-                try:
-                    loop = asyncio.new_event_loop()
-                    klines = loop.run_until_complete(
-                        self.data_fetcher.fetch_ohlcv(self.config.SYMBOL, '1m', 100)
-                    )
-                    loop.close()
-                except:
-                    pass
+            
+            # Método 1: Usar data_fetcher se disponível
+            if hasattr(self, 'data_fetcher') and self.data_fetcher:
+                if hasattr(self.data_fetcher, 'get_klines'):
+                    klines = self.data_fetcher.get_klines(self.config.SYMBOL, '1m', 100)
+                elif hasattr(self.data_fetcher, 'fetch_ohlcv'):
+                    # Tentar método assíncrono
+                    try:
+                        future = self.asyncio_thread.run_coroutine(
+                            self.data_fetcher.fetch_ohlcv(self.config.SYMBOL, '1m', 100)
+                        )
+                        klines = future.result(timeout=5) # Espera o resultado com timeout
+                    except Exception as e:
+                        logger.warning(f"Não foi possível buscar dados: {e}")
+                        # Gerar dados simulados para demonstração
+                        klines = self.generate_sample_klines()
+            else:
+                # Gerar dados simulados
+                klines = self.generate_sample_klines()
             
             if klines:
                 self.update_queue.put(('chart_data', klines))
@@ -901,10 +968,30 @@ class QuantumTradingInterface:
             # Executar análise avançada a cada 30 segundos
             current_time = time.time()
             if current_time - self.last_analysis_time > 30:
-                analysis = self.run_advanced_analysis_async()
-                if analysis:
-                    self.update_queue.put(('market_analysis', analysis))
-                    self.update_queue.put(('score_data', analysis.get('score', 0)))
+                print("🔄 Atualizando análise de mercado...")
+                
+                # Executar análise de forma síncrona
+                try:
+                    analysis = self.run_advanced_analysis_async()
+                    
+                    if analysis:
+                        # Atualizar métricas
+                        self.update_queue.put(('market_analysis', analysis))
+                        
+                        # Atualizar gráfico de score
+                        if 'score' in analysis:
+                            self.update_queue.put(('score_data', analysis['score']))
+                        
+                        # Atualizar heatmap de fatores
+                        if 'factors' in analysis:
+                            self.update_queue.put(('factor_data', analysis['factors']))
+                        
+                        print(f"✅ Análise atualizada - Score: {analysis.get('score', 0):.2f}")
+                    else:
+                        print("⚠️  Análise retornou None")
+                        
+                except Exception as e:
+                    print(f"❌ Erro na atualização da análise: {e}")
                 
                 self.last_analysis_time = current_time
             
@@ -920,299 +1007,883 @@ class QuantumTradingInterface:
             
         except Exception as e:
             logger.error(f"Erro na atualizacao: {e}")
+            # Forçar atualização do gráfico com dados simulados
+            klines = self.generate_sample_klines()
+            if klines:
+                self.update_queue.put(('chart_data', klines))
         
         # Agendar próxima atualização
         self.root.after(5000, self.update_data_and_chart)
     
-    def run_advanced_analysis_async(self):
-        """Executa análise avançada de forma assíncrona"""
+    def generate_sample_klines(self):
+        """Gera klines de exemplo para demonstração"""
+        import random
+        import time
+        
+        klines = []
+        base_price = 0.0815
+        current_time = int(time.time() * 1000) - (100 * 60000)  # 100 minutos atrás
+        
+        for i in range(100):
+            open_price = base_price * (1 + random.uniform(-0.001, 0.001))
+            close_price = open_price * (1 + random.uniform(-0.002, 0.002))
+            high_price = max(open_price, close_price) * (1 + random.uniform(0, 0.001))
+            low_price = min(open_price, close_price) * (1 - random.uniform(0, 0.001))
+            volume = random.uniform(1000000, 5000000)
+            
+            kline = [
+                current_time + (i * 60000),  # timestamp
+                open_price,                  # open
+                high_price,                  # high
+                low_price,                   # low
+                close_price,                 # close
+                volume,                      # volume
+                current_time + (i * 60000) + 59999,  # close time
+                volume * close_price,        # quote asset volume
+                100,                         # number of trades
+                volume * 0.5,                # taker buy base asset volume
+                volume * close_price * 0.5,  # taker buy quote asset volume
+                '0'                          # ignore
+            ]
+            
+            klines.append(kline)
+        
+        return klines
+
+    def generate_sample_analysis(self):
+        """Gera análise de exemplo quando dados reais não estão disponíveis"""
+        import random
+        import time
+        
+        print("📊 Gerando análise de exemplo...")
+        
+        # Fatores de exemplo com valores realistas
+        factors = {
+            'rsi': random.uniform(-0.8, 0.8),
+            'bb': random.uniform(-0.7, 0.7),
+            'volume': random.uniform(0.2, 1.0),
+            'momentum': random.uniform(-0.6, 0.6),
+            'ema_slope': random.uniform(-0.3, 0.3),
+            'vwap_distance': random.uniform(-0.2, 0.2),
+            'vwap_slope': random.uniform(-0.1, 0.1),
+            'order_flow': random.uniform(-0.4, 0.4),
+            'sentiment': random.uniform(-0.2, 0.2)
+        }
+        
+        # Calcular score baseado nos fatores
+        weights = {
+            'rsi': 0.25,
+            'bb': 0.20,
+            'volume': 0.20,
+            'momentum': 0.15,
+            'ema_slope': 0.10,
+            'vwap_distance': 0.05,
+            'vwap_slope': 0.02,
+            'order_flow': 0.02,
+            'sentiment': 0.01
+        }
+        
+        total_score = 0.5  # Score base
+        for factor, weight in weights.items():
+            if factor in factors:
+                total_score += factors[factor] * weight
+        
+        # Garantir que o score está entre 0 e 1
+        total_score = max(0, min(1, total_score))
+        
+        # Determinar tendência baseada no score
+        if total_score > 0.7:
+            trend = "ALTA"
+            recommendation = "COMPRA"
+            risk = "BAIXO"
+        elif total_score < 0.3:
+            trend = "BAIXA"
+            recommendation = "VENDA"
+            risk = "ALTO"
+        else:
+            trend = "NEUTRA"
+            recommendation = "AGUARDAR"
+            risk = "MÉDIO"
+        
+        analysis = {
+            'timestamp': datetime.now().isoformat(),
+            'score': float(total_score),
+            'trend': trend,
+            'volatility': random.choice(['BAIXA', 'MÉDIA', 'ALTA']),
+            'momentum': random.choice(['POSITIVO', 'NEUTRO', 'NEGATIVO']),
+            'order_flow': float(factors['order_flow']),
+            'vwap_slope': float(factors['vwap_slope']),
+            'recommendation': recommendation,
+            'risk_level': risk,
+            'factors': factors
+        }
+        
+        return analysis
+
+    def log_emergency_action(self, reason, details):
+        """Registra ações de emergência para auditoria"""
         try:
-            analysis = {}
+            log_entry = {
+                'timestamp': datetime.now().isoformat(),
+                'action': 'EMERGENCY_SELL',
+                'reason': reason,
+                'details': details,
+                'balance_before': float(getattr(self.trading_engine, 'current_capital', 0)),
+                'position_before': float(getattr(self.trading_engine, 'position_size', 0))
+            }
             
-            # Obter dados básicos
-            if hasattr(self.market_analyzer, 'analyze_market_conditions'):
-                analysis = self.market_analyzer.analyze_market_conditions()
-            
-            # Adicionar fatores avançados
-            if self.advanced_factors:
-                # Simular dados de fatores (em produção, obter dados reais)
-                factors = {
-                    'RSI': 0.7,
-                    'BB': 0.5,
-                    'VOL': 0.8,
-                    'MOM': 0.6,
-                    'VWAP': 0.4,
-                    'OFI': 0.3,
-                    'SENT': 0.5
-                }
-                analysis['factors'] = factors
-            
-            return analysis
-            
+            log_dir = 'logs'
+            if not os.path.exists(log_dir):
+                os.makedirs(log_dir)
+                
+            with open(os.path.join(log_dir, 'emergency_audit.log'), 'a', encoding='utf-8') as f:
+                f.write(json.dumps(log_entry) + '\n')
         except Exception as e:
-            logger.error(f"Erro na análise avançada: {e}")
-            return {}
-    
-    def optimize_factors(self):
-        """Executa otimização de fatores"""
+            print(f"❌ Erro ao registrar log de auditoria: {e}")
+
+    def emergency_sell(self):
+        """Venda de emergência - fecha tudo imediatamente"""
         try:
-            print("\n" + "="*60)
-            print("INICIANDO OTIMIZAÇÃO DE FATORES")
-            print("="*60)
+            print("\n🚨 INICIANDO VENDA DE EMERGÊNCIA...")
             
-            if self.factor_optimizer:
-                # Em produção, usar dados históricos reais
-                # Por enquanto, mostrar mensagem
-                print("📊 Otimização configurada. Em produção, use dados históricos.")
-                print("✅ Para otimização real, execute:")
-                print("   python -m core.factor_optimizer")
-                
-                # Carregar pesos otimizados existentes
-                weights = self.factor_optimizer.load_optimized_weights()
-                if weights:
-                    print(f"📊 Pesos otimizados carregados:")
-                    for factor, weight in weights.items():
-                        print(f"   {factor}: {weight:.3f}")
+            if not hasattr(self.trading_engine, 'position_opened') or not self.trading_engine.position_opened:
+                print("✅ Nenhuma posição aberta para venda de emergência")
+                return
             
-            else:
-                print("❌ Otimizador de fatores não disponível")
-                
-        except Exception as e:
-            print(f"❌ Erro na otimização: {e}")
-    
-    def update_factor_weights(self):
-        """Atualiza pesos dos fatores dinamicamente"""
-        try:
-            print("\n🔄 Atualizando pesos dos fatores...")
+            import tkinter.messagebox as messagebox
+            confirm = messagebox.askyesno(
+                "VENDA DE EMERGÊNCIA",
+                "🚨 ATENÇÃO: VENDA DE EMERGÊNCIA!\n\n"
+                "Deseja fechar TODAS as posições IMEDIATAMENTE?\n"
+                "Esta ação NÃO considera P&L.\n\n"
+                f"Símbolo: {getattr(self.trading_engine, 'symbol', 'DOGEUSDT')}\n"
+                f"Capital: ${getattr(self.trading_engine, 'current_capital', 0):.2f}\n\n"
+                "CONFIRMAR VENDA DE EMERGÊNCIA?"
+            )
             
-            if hasattr(self.trading_engine, 'strategy') and self.trading_engine.strategy:
-                # Obter métricas recentes
-                metrics = self.trading_engine.strategy.get_strategy_metrics()
-                win_rate = metrics.get('recent_win_rate', 0)
-                
-                print(f"📊 Win rate recente: {win_rate:.1%}")
-                
-                # Ajustar pesos baseado em performance
-                if win_rate > 0.6:
-                    print("🎯 Performance boa - mantendo pesos atuais")
-                elif win_rate < 0.4:
-                    print("⚠️ Performance baixa - considerando reotimização")
+            if confirm:
+                # Modificar emergency_sell para pedir confirmação dupla
+                confirm2 = messagebox.askyesno(
+                    "CONFIRMAÇÃO FINAL",
+                    "ULTIMA CHANCE: Esta ação é IRREVERSÍVEL!\n"
+                    "Deseja realmente executar a venda de emergência?"
+                )
+
+                if confirm2:
+                    print("🚨 Confirmada venda de emergência...")
+                    self.log_emergency_action(
+                        reason="USER_TRIGGERED",
+                        details="Botão de venda de emergência pressionado na interface."
+                    )
+
+                    timeout_triggered = threading.Event()
+
+                    def emergency_timeout():
+                        """Força o fechamento se o trading engine não responder."""
+                        if not timeout_triggered.is_set():
+                            timeout_triggered.set()
+                            print("⚠️ Timeout de segurança ativado - Forçando fechamento via API direta!")
+                            self.log_emergency_action(
+                                reason="EMERGENCY_TIMEOUT",
+                                details="O trading engine não respondeu em 10 segundos. Forçando fechamento."
+                            )
+
+                            try:
+                                # Tenta fechar a posição diretamente via cliente
+                                if self.client and hasattr(self.client, 'emergency_close_position'):
+                                    future = self.asyncio_thread.run_coroutine(
+                                        self.client.emergency_close_position(self.trading_engine.symbol)
+                                    )
+                                    success = future.result(timeout=10)
+                                    if success:
+                                        print("✅ Fechamento forçado via API enviado.")
+                                    else:
+                                        print("❌ Falha no fechamento forçado via API.")
+                            except Exception as e:
+                                print(f"❌ Erro no timeout de emergência: {e}")
+                    
+                    # Iniciar timer de segurança
+                    timeout_timer = threading.Timer(10.0, emergency_timeout)
+                    timeout_timer.start()
+
+                    # Verificar se o método existe no trading engine
+                    if hasattr(self.trading_engine, 'emergency_sell_all'):
+                        try:
+                            future = self.asyncio_thread.run_coroutine(self.trading_engine.emergency_sell_all())
+                            success = future.result(timeout=10)
+                            
+                            if success and not timeout_triggered.is_set():
+                                print("✅ Venda de emergência concluída com sucesso!")
+                            elif not timeout_triggered.is_set():
+                                print("❌ Falha na venda de emergência")
+                        except Exception as e:
+                            if not timeout_triggered.is_set():
+                                print(f"❌ Erro na venda de emergência: {e}")
+                    else:
+                        if not timeout_triggered.is_set():
+                            print("❌ Método emergency_sell_all não disponível no trading engine")
+                    
+                    # Cancelar o timer se a operação foi concluída
+                    timeout_timer.cancel()
+                    timeout_triggered.set() # Marcar como concluído para evitar execução do timer
                 else:
-                    print("📈 Performance estável")
+                    print("❌ Venda de emergência cancelada na confirmação final.")
+        except Exception as e:
+            print(f"❌ Erro na venda de emergência: {e}")
+
+    def toggle_auto_trading(self):
+        """Ativa/desativa trading automático"""
+        if self.trading_engine.position_opened:
+            response = messagebox.askyesno(
+                "Posição Aberta",
+                "Existe uma posição aberta. Deseja continuar?\n"
+                "Recomenda-se fechar a posição primeiro."
+            )
+            if not response:
+                return
+        
+        self.auto_trading_enabled = not self.auto_trading_enabled
+        
+        if hasattr(self.trading_engine, 'set_auto_trading'):
+            self.trading_engine.set_auto_trading(self.auto_trading_enabled)
+        
+        if self.auto_trading_enabled:
+            self.auto_trade_btn.config(text="PARAR TRADING AUTOMATICO", bg='#55aa55')
+            self.auto_status_var.set("Trading: ATIVADO")
+            print("✅ Trading automático ATIVADO")
+        else:
+            self.auto_trade_btn.config(text="INICIAR TRADING AUTOMATICO", bg='#aa5555')
+            self.auto_status_var.set("Trading: DESATIVADO")
+            print("⏸️ Trading automático DESATIVADO")
+
+    # ============================================
+    # MÉTODOS FALTANTES - ADICIONAR ANTES DAS CLASSES MOCK
+    # ============================================
+
+    def optimize_factors(self):
+        """Otimiza os pesos dos fatores usando otimização bayesiana"""
+        try:
+            print("\n⚙️  Iniciando otimização de fatores...")
             
+            if not hasattr(self, 'factor_optimizer') or self.factor_optimizer is None:
+                print("❌ Otimizador de fatores não disponível")
+                return
+            
+            # Executar otimização
+            if hasattr(self.factor_optimizer, 'run_optimization'):
+                results = self.factor_optimizer.run_optimization()
+                
+                if results and 'best_params' in results:
+                    print("✅ Otimização concluída!")
+                    print(f"🎯 Melhores parâmetros: {results['best_params']}")
+                    
+                    # Atualizar pesos na estratégia
+                    if hasattr(self.trading_engine, 'strategy'):
+                        self.trading_engine.strategy.update_factor_weights(results['best_params'])
+                        print("📊 Pesos dos fatores atualizados na estratégia")
+                    
+                    # Mostrar resultados
+                    messagebox.showinfo(
+                        "Otimização Concluída",
+                        f"Otimização bayesiana concluída!\n\n"
+                        f"Melhor score: {results.get('best_score', 0):.3f}\n"
+                        f"Parâmetros otimizados aplicados."
+                    )
+                else:
+                    print("❌ Nenhum resultado válido da otimização")
+            else:
+                print("❌ Método de otimização não disponível")
+                
+        except Exception as e:
+            print(f"❌ Erro na otimização de fatores: {e}")
+
+    def update_factor_weights(self):
+        """Atualiza os pesos dos fatores na interface"""
+        try:
+            print("\n📊 Atualizando pesos dos fatores...")
+            
+            if hasattr(self.trading_engine, 'strategy'):
+                weights = self.trading_engine.strategy.get_factor_weights()
+                
+                if weights:
+                    print("✅ Pesos atuais dos fatores:")
+                    for factor, weight in weights.items():
+                        print(f"  {factor}: {weight:.3f}")
+                    
+                    # Atualizar display se disponível
+                    if hasattr(self, 'portfolio_vars'):
+                        self.update_queue.put(('log', "\n📊 Fatores atualizados\n"))
+                else:
+                    print("❌ Não foi possível obter pesos dos fatores")
             else:
                 print("❌ Estratégia não disponível")
                 
         except Exception as e:
             print(f"❌ Erro ao atualizar pesos: {e}")
-    
+
     def run_advanced_analysis(self):
-        """Executa análise avançada"""
+        """Executa análise avançada do mercado"""
         try:
             print("\n🔍 Executando análise avançada...")
             
-            # Análise de mercado
             analysis = self.run_advanced_analysis_async()
             
             if analysis:
-                print(f"📊 Score: {analysis.get('score', 0):.2f}")
-                print(f"📈 Tendência: {analysis.get('trend', '---')}")
-                print(f"⚡ Volatilidade: {analysis.get('volatility', '---')}")
-                print(f"🎯 Recomendação: {analysis.get('recommendation', '---')}")
+                # Atualizar interface com resultados
+                self.update_queue.put(('market_analysis', analysis))
+                self.update_queue.put(('score_data', analysis.get('score', 0)))
                 
-                if 'factors' in analysis:
-                    print("\n📊 Contribuição dos fatores:")
-                    for factor, value in analysis['factors'].items():
-                        print(f"   {factor}: {value:.2f}")
-            
-            # Análise de risco
-            if hasattr(self.trading_engine, 'risk_manager'):
-                risk_metrics = self.trading_engine.risk_manager.get_risk_metrics()
-                print(f"\n📉 Drawdown atual: {risk_metrics.get('current_drawdown_percent', 0):.1f}%")
-                print(f"⚠️ VaR atual: {risk_metrics.get('current_var_percent', 0):.1f}%")
-                print(f"📊 Sharpe Ratio: {risk_metrics.get('sharpe_ratio', 0):.2f}")
+                print("✅ Análise concluída!")
+                print(f"📈 Score atual: {analysis.get('score', 0):.2f}")
+                print(f"📊 Tendência: {analysis.get('trend', 'N/A')}")
+                print(f"⚡ Momentum: {analysis.get('momentum', 'N/A')}")
+                
+                return analysis
+            else:
+                print("❌ Não foi possível executar a análise")
+                return None
                 
         except Exception as e:
             print(f"❌ Erro na análise avançada: {e}")
-    
-    def show_risk_report(self):
-        """Mostra relatório de risco detalhado"""
+            return None
+
+    def run_advanced_analysis_async(self):
+        """Versão assíncrona da análise avançada - CORRIGIDA E SIMPLIFICADA"""
         try:
-            print("\n" + "="*60)
-            print("RELATÓRIO DE RISCO DETALHADO")
-            print("="*60)
+            print("🔍 Executando análise de mercado em tempo real...")
             
-            if hasattr(self.trading_engine, 'risk_manager'):
-                risk_metrics = self.trading_engine.risk_manager.get_risk_metrics()
-                recommendation = self.trading_engine.risk_manager.get_recommendation()
+            # Obter dados em tempo real
+            klines = []
+            
+            # Se não conseguir obter dados, usar análise de exemplo
+            try:
+                if hasattr(self, 'trading_engine') and self.trading_engine:
+                    if hasattr(self.trading_engine, 'data_fetcher'):
+                        future = self.asyncio_thread.run_coroutine(
+                            self.trading_engine.data_fetcher.fetch_ohlcv(
+                                self.config.SYMBOL, 
+                                self.config.FAST_TIMEFRAME, 
+                                100
+                            ))
+                        klines = future.result(timeout=5)
+            except Exception as e:
+                print(f"⚠️  Não foi possível buscar dados: {e}")
+            
+            # Se ainda não tem dados, gerar dados simulados
+            if not klines or len(klines) < 20:
+                print("⚠️  Dados insuficientes, usando análise de exemplo")
+                return self.generate_sample_analysis()
+            
+            # Converter para DataFrame
+            import pandas as pd
+            
+            try:
+                # Formato Binance padrão
+                df = pd.DataFrame(klines, columns=[
+                    'timestamp', 'open', 'high', 'low', 'close', 'volume',
+                    'close_time', 'quote_asset_volume', 'trades',
+                    'taker_buy_base', 'taker_buy_quote', 'ignore'
+                ])
                 
-                print(f"\n📊 MÉTRICAS DE RISCO:")
-                print(f"   Total Trades: {risk_metrics.get('total_trades', 0)}")
-                print(f"   Win Rate: {risk_metrics.get('win_rate', 0):.1f}%")
-                print(f"   Perdas Consecutivas: {risk_metrics.get('consecutive_losses', 0)}")
-                print(f"   Drawdown Atual: {risk_metrics.get('current_drawdown_percent', 0):.1f}%")
-                print(f"   Drawdown Máximo: {risk_metrics.get('max_drawdown_percent', 0):.1f}%")
-                print(f"   Value at Risk (95%): {risk_metrics.get('current_var_percent', 0):.1f}%")
-                print(f"   Sharpe Ratio: {risk_metrics.get('sharpe_ratio', 0):.2f}")
-                print(f"   Fator de Lucro: {risk_metrics.get('profit_factor', 0):.2f}")
+                # Converter tipos numéricos
+                for col in ['open', 'high', 'low', 'close', 'volume']:
+                    df[col] = pd.to_numeric(df[col], errors='coerce')
                 
-                print(f"\n🎯 RECOMENDAÇÕES:")
-                print(f"   Nível de Risco: {recommendation.get('risk_level', '---')}")
-                print(f"   Multiplicador Posição: {recommendation.get('position_size_multiplier', 1.0):.2f}")
-                print(f"   Risco por Trade Sugerido: {recommendation.get('suggested_risk_per_trade', 2):.1f}%")
+                df = df.dropna(subset=['open', 'high', 'low', 'close', 'volume'])
                 
-                if recommendation.get('should_stop', False):
-                    print(f"\n🚨 ALERTA: {recommendation.get('reason', '---')}")
+                if len(df) < 20:
+                    print("⚠️  Dados insuficientes após limpeza")
+                    return self.generate_sample_analysis()
+                
+                # Extrair valores escalares para evitar problemas com Series
+                current_close = float(df['close'].iloc[-1])
+                current_high = float(df['high'].iloc[-1])
+                current_low = float(df['low'].iloc[-1])
+                current_open = float(df['open'].iloc[-1])
+                current_volume = float(df['volume'].iloc[-1])
+                
+                # Calcular fatores técnicos com valores escalares
+                factors = {}
+                
+                # 1. RSI (simplificado)
+                if len(df) >= 14:
+                    try:
+                        # Cálculo manual do RSI para evitar problemas com pandas
+                        gains = []
+                        losses = []
+                        
+                        for i in range(1, min(15, len(df))):
+                            change = df['close'].iloc[-i] - df['close'].iloc[-(i+1)]
+                            gains.append(max(change, 0))
+                            losses.append(max(-change, 0))
+                        
+                        avg_gain = sum(gains) / len(gains) if gains else 1
+                        avg_loss = sum(losses) / len(losses) if losses else 1
+                        
+                        if avg_loss == 0:
+                            rsi = 100
+                        else:
+                            rs = avg_gain / avg_loss
+                            rsi = 100 - (100 / (1 + rs))
+                        
+                        factors['rsi'] = ((rsi - 50) / 20)  # Normalizar para -1 a 1
+                    except:
+                        factors['rsi'] = 0.0
+                
+                # 2. Bollinger Bands (simplificado)
+                if len(df) >= 20:
+                    try:
+                        # Calcular SMA dos últimos 20 preços
+                        recent_prices = df['close'].tail(20).values
+                        sma = np.mean(recent_prices)
+                        std = np.std(recent_prices)
+                        
+                        upper_band = sma + (std * 2)
+                        lower_band = sma - (std * 2)
+                        
+                        if upper_band != lower_band:
+                            bb_position = (current_close - lower_band) / (upper_band - lower_band)
+                            factors['bb'] = (bb_position - 0.5) * 2  # Normalizar para -1 a 1
+                        else:
+                            factors['bb'] = 0.0
+                    except:
+                        factors['bb'] = 0.0
+                
+                # 3. Volume
+                try:
+                    avg_volume = df['volume'].tail(20).mean()
+                    if avg_volume > 0:
+                        volume_ratio = min(current_volume / avg_volume, 3) / 3
+                        factors['volume'] = float(volume_ratio)
+                    else:
+                        factors['volume'] = 0.5
+                except:
+                    factors['volume'] = 0.5
+                
+                # 4. Momentum
+                if len(df) >= 10:
+                    try:
+                        price_10_bars_ago = float(df['close'].iloc[-10])
+                        momentum = (current_close / price_10_bars_ago - 1) * 100
+                        # Normalizar para -1 a 1
+                        factors['momentum'] = max(min(momentum / 10, 1), -1)
+                    except:
+                        factors['momentum'] = 0.0
+                
+                # 5. EMA Slope (simplificado)
+                if len(df) >= 9:
+                    try:
+                        # EMA manual
+                        span = 9
+                        alpha = 2 / (span + 1)
+                        ema_values = []
+                        ema_prev = float(df['close'].iloc[0])
+                        
+                        for price in df['close'].values[1:]:
+                            ema = alpha * float(price) + (1 - alpha) * ema_prev
+                            ema_values.append(ema)
+                            ema_prev = ema
+                        
+                        if len(ema_values) >= 5:
+                            current_ema = ema_values[-1]
+                            ema_5_bars_ago = ema_values[-5]
+                            ema_slope = (current_ema - ema_5_bars_ago) / ema_5_bars_ago * 100
+                            factors['ema_slope'] = max(min(ema_slope / 5, 1), -1)
+                        else:
+                            factors['ema_slope'] = 0.0
+                    except:
+                        factors['ema_slope'] = 0.0
+                
+                # 6. VWAP (simplificado)
+                try:
+                    typical_price = (current_high + current_low + current_close) / 3
+                    # Usar apenas dados recentes
+                    typical_prices = []
+                    volumes = []
+                    
+                    for i in range(min(20, len(df))):
+                        idx = -(i+1)
+                        tp = (float(df['high'].iloc[idx]) + float(df['low'].iloc[idx]) + float(df['close'].iloc[idx])) / 3
+                        vol = float(df['volume'].iloc[idx])
+                        typical_prices.append(tp)
+                        volumes.append(vol)
+                    
+                    vwap_numerator = sum(tp * vol for tp, vol in zip(typical_prices, volumes))
+                    vwap_denominator = sum(volumes)
+                    
+                    if vwap_denominator > 0:
+                        vwap = vwap_numerator / vwap_denominator
+                        vwap_distance = (current_close - vwap) / vwap * 100
+                        factors['vwap_distance'] = max(min(vwap_distance / 5, 1), -1)
+                        
+                        # VWAP Slope (simplificado)
+                        if len(typical_prices) >= 5:
+                            recent_vwap = sum(typical_prices[:5] * volumes[:5]) / sum(volumes[:5]) if sum(volumes[:5]) > 0 else vwap
+                            vwap_slope = (vwap - recent_vwap) / recent_vwap * 100
+                            factors['vwap_slope'] = max(min(vwap_slope / 2, 1), -1)
+                        else:
+                            factors['vwap_slope'] = 0.0
+                    else:
+                        factors['vwap_distance'] = 0.0
+                        factors['vwap_slope'] = 0.0
+                except:
+                    factors['vwap_distance'] = 0.0
+                    factors['vwap_slope'] = 0.0
+                
+                # 7. Order Flow (simulado)
+                factors['order_flow'] = 0.0
+                
+                # 8. Sentiment do Twitter
+                sentiment_score = 0.0
+                if hasattr(self, 'trading_engine') and hasattr(self.trading_engine, 'strategy'):
+                    if hasattr(self.trading_engine.strategy, 'get_current_sentiment'):
+                        try:
+                            sentiment_data = self.trading_engine.strategy.get_current_sentiment()
+                            sentiment_score = float(sentiment_data.get('weighted_score', 0))
+                        except:
+                            pass
+                factors['sentiment'] = sentiment_score
+                
+                # Calcular score total baseado nos fatores
+                weights = {
+                    'rsi': 0.25,
+                    'bb': 0.20,
+                    'volume': 0.20,
+                    'momentum': 0.15,
+                    'ema_slope': 0.10,
+                    'vwap_distance': 0.05,
+                    'vwap_slope': 0.02,
+                    'order_flow': 0.02,
+                    'sentiment': 0.01
+                }
+                
+                total_score = 0.5  # Score base neutro
+                for factor, weight in weights.items():
+                    if factor in factors:
+                        # GARANTIR que é um float
+                        factor_value = float(factors[factor])
+                        contribution = factor_value * weight
+                        total_score += contribution
+                
+                # Garantir que o score está entre 0 e 1
+                total_score = float(total_score)
+                total_score = max(0.0, min(1.0, total_score))
+                
+                # Determinar tendência
+                if total_score >= 0.7:
+                    trend = "ALTA FORTE"
+                    recommendation = "COMPRA FORTE"
+                    risk_level = "BAIXO"
+                elif total_score >= 0.6:
+                    trend = "ALTA"
+                    recommendation = "COMPRA"
+                    risk_level = "BAIXO-MÉDIO"
+                elif total_score <= 0.3:
+                    trend = "BAIXA FORTE"
+                    recommendation = "VENDA FORTE"
+                    risk_level = "ALTO"
+                elif total_score <= 0.4:
+                    trend = "BAIXA"
+                    recommendation = "VENDA"
+                    risk_level = "MÉDIO-ALTO"
                 else:
-                    print(f"\n✅ Status: {recommendation.get('reason', 'OK')}")
-            
-            else:
-                print("❌ Gerenciador de risco não disponível")
+                    trend = "NEUTRA"
+                    recommendation = "AGUARDAR"
+                    risk_level = "MÉDIO"
+                
+                # Calcular volatilidade
+                try:
+                    recent_closes = df['close'].tail(20).values
+                    if len(recent_closes) >= 2:
+                        returns = np.diff(recent_closes) / recent_closes[:-1]
+                        volatility = np.std(returns) * 100 if len(returns) > 0 else 3.0
+                        
+                        if volatility > 5:
+                            vol_level = "ALTA"
+                        elif volatility > 2:
+                            vol_level = "MÉDIA"
+                        else:
+                            vol_level = "BAIXA"
+                    else:
+                        vol_level = "MÉDIA"
+                except:
+                    vol_level = "MÉDIA"
+                
+                # Resultado final
+                analysis = {
+                    'timestamp': datetime.now().isoformat(),
+                    'score': total_score,
+                    'trend': trend,
+                    'volatility': vol_level,
+                    'momentum': "POSITIVO" if factors.get('momentum', 0) > 0.1 else 
+                               "NEGATIVO" if factors.get('momentum', 0) < -0.1 else "NEUTRO",
+                    'order_flow': float(factors.get('order_flow', 0)),
+                    'vwap_slope': float(factors.get('vwap_slope', 0)),
+                    'recommendation': recommendation,
+                    'risk_level': risk_level,
+                    'factors': factors
+                }
+                
+                print(f"✅ Análise concluída - Score: {total_score:.2f}, Tendência: {trend}")
+                return analysis
+                
+            except Exception as e:
+                print(f"❌ Erro no processamento dos dados: {e}")
+                import traceback
+                traceback.print_exc()
+                return self.generate_sample_analysis()
                 
         except Exception as e:
-            print(f"❌ Erro no relatório de risco: {e}")
-    
-    def emergency_sell(self):
-        """Venda de emergência"""
-        if not hasattr(self.trading_engine, 'position_opened') or not self.trading_engine.position_opened:
-            messagebox.showwarning("Sem Posicao", "Nao ha posicao aberta para venda de emergencia.")
-            return
-        
-        confirm = messagebox.askyesno(
-            "VENDA DE EMERGENCIA",
-            "ATENCAO: VENDA DE EMERGENCIA!\n\n"
-            "Deseja fechar a posicao IMEDIATAMENTE?\n"
-            "Esta acao NAO considera P&L.\n\n"
-            f"Simbolo: {getattr(self.trading_engine, 'current_symbol', 'N/A')}\n"
-            f"Quantidade: {getattr(self.trading_engine, 'position_size', 0)} DOGE\n\n"
-            "CONFIRMAR VENDA DE EMERGENCIA?"
-        )
-        
-        if confirm:
-            success = False
-            if hasattr(self.trading_engine, 'emergency_sell_all'):
-                try:
-                    import asyncio
-                    loop = asyncio.new_event_loop()
-                    success = loop.run_until_complete(self.trading_engine.emergency_sell_all())
-                    loop.close()
-                except:
-                    pass
+            print(f"❌ Erro na análise assíncrona: {e}")
+            import traceback
+            traceback.print_exc()
+            return self.generate_sample_analysis()
+
+    def show_risk_report(self):
+        """Exibe relatório detalhado de risco"""
+        try:
+            print("\n📋 Gerando relatório de risco...")
             
-            if success:
-                messagebox.showinfo("Sucesso", "Venda de emergencia executada!")
-            else:
-                messagebox.showerror("Erro", "Falha na venda de emergencia!")
-    
+            if not hasattr(self.trading_engine, 'risk_manager'):
+                print("❌ Gerenciador de risco não disponível")
+                return
+            
+            risk_report = {}
+            if hasattr(self.trading_engine.risk_manager, 'generate_risk_report'):
+                risk_report = self.trading_engine.risk_manager.generate_risk_report()
+            
+            if not risk_report:
+                # Criar relatório básico
+                portfolio = self.trading_engine.get_portfolio_info() if hasattr(self.trading_engine, 'get_portfolio_info') else {}
+                risk_report = {
+                    'current_capital': portfolio.get('usdt_balance', 0),
+                    'position_size': portfolio.get('position_size', 0),
+                    'current_drawdown': portfolio.get('risk_metrics', {}).get('current_drawdown_percent', 0),
+                    'var_95': portfolio.get('risk_metrics', {}).get('current_var_percent', 0),
+                    'sharpe_ratio': portfolio.get('risk_metrics', {}).get('sharpe_ratio', 0),
+                    'profit_factor': portfolio.get('risk_metrics', {}).get('profit_factor', 0),
+                    'consecutive_losses': portfolio.get('consecutive_losses', 0),
+                    'max_daily_loss': self.config.MAX_DAILY_LOSS_PERCENT,
+                    'risk_per_trade': self.config.RISK_PER_TRADE_PERCENT
+                }
+            
+            # Exibir relatório em uma nova janela
+            report_window = tk.Toplevel(self.root)
+            report_window.title("Relatório de Risco - Quantum Doge Trader")
+            report_window.geometry("600x400")
+            report_window.configure(bg='#0f0f23')
+            
+            # Título
+            title_label = tk.Label(
+                report_window,
+                text="📊 RELATÓRIO DE RISCO DETALHADO",
+                bg='#0f0f23',
+                fg='#00ffcc',
+                font=('Segoe UI', 16, 'bold')
+            )
+            title_label.pack(pady=10)
+            
+            # Frame para conteúdo
+            content_frame = tk.Frame(report_window, bg='#1a1a2e')
+            content_frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=10)
+            
+            # Criar texto do relatório
+            report_text = tk.Text(
+                content_frame,
+                bg='#1a1a2e',
+                fg='#00ffcc',
+                font=('Consolas', 10),
+                wrap=tk.WORD,
+                height=20
+            )
+            report_text.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+            
+            # Adicionar conteúdo
+            report_content = f"""
+{'='*60}
+RELATÓRIO DE RISCO - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+{'='*60}
+
+💰 CAPITAL E POSIÇÃO:
+  • Capital Atual: ${risk_report.get('current_capital', 0):.2f}
+  • Tamanho da Posição: {risk_report.get('position_size', 0):.6f}
+  • Posição Aberta: {'SIM' if risk_report.get('position_size', 0) > 0 else 'NÃO'}
+
+📉 MÉTRICAS DE RISCO:
+  • Drawdown Atual: {risk_report.get('current_drawdown', 0):.1f}%
+  • VaR (95%): {risk_report.get('var_95', 0):.1f}%
+  • Sharpe Ratio: {risk_report.get('sharpe_ratio', 0):.2f}
+  • Fator de Lucro: {risk_report.get('profit_factor', 0):.2f}
+
+⚠️ LIMITES E CONTROLES:
+  • Perdas Consecutivas: {risk_report.get('consecutive_losses', 0)}/{self.config.MAX_CONSECUTIVE_LOSSES}
+  • Perda Diária Máxima: {risk_report.get('max_daily_loss', 0)}%
+  • Risco por Trade: {risk_report.get('risk_per_trade', 0)}%
+  • Posição Máxima: {self.config.MAX_POSITION_PERCENT*100:.0f}%
+
+🔍 RECOMENDAÇÕES:
+"""
+            
+            # Adicionar recomendações baseadas no risco
+            if risk_report.get('current_drawdown', 0) > 10:
+                report_content += "  • ⚠️ Drawdown alto - considerar reduzir posição\n"
+            if risk_report.get('consecutive_losses', 0) >= self.config.MAX_CONSECUTIVE_LOSSES - 1:
+                report_content += "  • ⚠️ Muitas perdas consecutivas - trading suspenso\n"
+            if risk_report.get('profit_factor', 0) < 1.0:
+                report_content += "  • ⚠️ Fator de lucro abaixo de 1 - revisar estratégia\n"
+            
+            report_content += f"\n{'='*60}\n"
+            
+            report_text.insert(tk.END, report_content)
+            report_text.config(state=tk.DISABLED)  # Tornar somente leitura
+            
+            # Botão de fechar
+            close_btn = tk.Button(
+                report_window,
+                text="FECHAR RELATÓRIO",
+                command=report_window.destroy,
+                bg='#ff4444',
+                fg='white',
+                font=('Segoe UI', 10, 'bold'),
+                cursor='hand2'
+            )
+            close_btn.pack(pady=10)
+            
+            print("✅ Relatório de risco gerado")
+            
+        except Exception as e:
+            print(f"❌ Erro ao gerar relatório de risco: {e}")
+
+    def clear_console(self):
+        """Limpa o console de logs"""
+        try:
+            self.console_output.delete(1.0, tk.END)
+            print("🧹 Console limpo")
+        except Exception as e:
+            print(f"❌ Erro ao limpar console: {e}")
+
     def manual_close_position(self):
         """Fecha posição manualmente"""
-        if not hasattr(self.trading_engine, 'position_opened') or not self.trading_engine.position_opened:
-            messagebox.showinfo("Sem Posicao", "Nao ha posicao aberta para fechar.")
-            return
-        
-        current_price = 0
-        if hasattr(self.data_fetcher, 'get_current_price'):
-            try:
-                import asyncio
-                loop = asyncio.new_event_loop()
-                current_price = loop.run_until_complete(
-                    self.data_fetcher.get_current_price(
-                        getattr(self.trading_engine, 'current_symbol', self.config.SYMBOL)
-                    )
-                )
-                loop.close()
-            except:
-                pass
-        
-        confirm = messagebox.askyesno(
-            "Fechar Posicao",
-            f"Deseja fechar a posicao manualmente?\n\n"
-            f"Simbolo: {getattr(self.trading_engine, 'current_symbol', 'N/A')}\n"
-            f"Quantidade: {getattr(self.trading_engine, 'position_size', 0)}\n"
-            f"Preco Entrada: ${getattr(self.trading_engine, 'entry_price', 0):.6f}\n"
-            f"Preco Atual: ${current_price:.6f if current_price else 0}\n\n"
-            "Esta e uma venda NORMAL."
-        )
-        
-        if confirm and current_price:
-            if hasattr(self.trading_engine, '_close_position'):
+        try:
+            print("\n🔄 Fechando posição manualmente...")
+            
+            if not hasattr(self.trading_engine, 'position_opened') or not self.trading_engine.position_opened:
+                print("✅ Nenhuma posição aberta para fechar")
+                return
+            
+            confirm = messagebox.askyesno(
+                "Fechar Posição",
+                f"Deseja fechar a posição atual?\n\n"
+                f"Símbolo: {getattr(self.trading_engine, 'symbol', 'DOGEUSDT')}\n"
+                f"Tamanho: {getattr(self.trading_engine, 'position_size', 0):.6f}\n"
+                f"Preço de Entrada: ${getattr(self.trading_engine, 'entry_price', 0):.6f}\n\n"
+                f"Esta ação executará uma ordem de mercado."
+            )
+            
+            if confirm:
+                print("🚀 Executando fechamento manual...")
+                
+                if hasattr(self.trading_engine, 'close_position'):
+                    try:
+                        future = self.asyncio_thread.run_coroutine(self.trading_engine.close_position())
+                        success = future.result(timeout=10)
+                        
+                        if success:
+                            print("✅ Posição fechada com sucesso!")
+                        else:
+                            print("❌ Falha ao fechar posição")
+                    except Exception as e:
+                        print(f"❌ Erro ao fechar posição: {e}")
+                else:
+                    print("❌ Método close_position não disponível")
+                    
+        except Exception as e:
+            print(f"❌ Erro no fechamento manual: {e}")
+
+    def on_closing(self):
+        """Gerencia o fechamento da janela principal"""
+        try:
+            if messagebox.askokcancel("Sair", "Deseja realmente sair do Quantum Doge Trader?"):
+                print("\n🔌 Encerrando aplicação...")
+                
+                # Restaurar stdout original
+                if hasattr(self, '_original_stdout'):
+                    sys.stdout = self._original_stdout
+                
+                # Parar threads
+                if hasattr(self, 'trading_thread') and self.trading_thread:
+                    self.trading_thread.stop()
+
+                # Parar thread asyncio
+                if hasattr(self, 'asyncio_thread') and self.asyncio_thread:
+                    self.asyncio_thread.stop()
+                
+                # Parar data fetcher
+                if hasattr(self.data_fetcher, 'stop'):
+                    try:
+                        self.data_fetcher.stop()
+                    except:
+                        pass
+                
+                # Fechar conexões
+                if hasattr(self.client, 'close'):
+                    try:
+                        self.client.close()
+                    except:
+                        pass
+                
+                print("✅ Aplicação encerrada corretamente")
+                self.root.destroy()
+                
+        except Exception as e:
+            print(f"❌ Erro ao encerrar: {e}")
+            self.root.destroy()
+
+    def cleanup(self):
+        """Limpeza segura antes de encerrar - VERSÃO CORRIGIDA"""
+        try:
+            print("\n🧹 Iniciando limpeza segura...")
+            
+            # 1. Parar thread de trading
+            if hasattr(self, 'trading_thread') and self.trading_thread:
+                print("⏹️  Parando thread de trading...")
+                self.trading_thread.stop()
+                
+                # Aguardar thread terminar
+                for i in range(5):  # Tentar por 5 segundos
+                    if not self.trading_thread.is_alive():
+                        print("✅ Thread de trading parada")
+                        break
+                    time.sleep(1)
+                else:
+                    print("⚠️  Thread de trading não parou completamente")
+            
+            # 2. Parar data fetcher
+            if hasattr(self, 'data_fetcher') and self.data_fetcher:
+                print("⏹️  Parando data fetcher...")
                 try:
-                    import asyncio
-                    loop = asyncio.new_event_loop()
-                    loop.run_until_complete(
-                        self.trading_engine._close_position("MANUAL", current_price)
-                    )
-                    loop.close()
+                    if hasattr(self.data_fetcher, 'stop'):
+                        self.data_fetcher.stop()
                 except:
                     pass
-    
-    def toggle_auto_trading(self):
-        """Alterna trading automático"""
-        if not self.auto_trading_enabled:
-            if hasattr(self.trading_engine, 'set_auto_trading'):
-                self.trading_engine.set_auto_trading(True)
-            self.auto_trading_enabled = True
-            self.auto_trade_btn.config(text="PARAR TRADING AUTOMATICO", bg='#55aa55')
-            self.auto_status_var.set("Trading: ATIVADO")
-            print("\n" + "="*60)
-            print("TRADING AUTOMATICO INICIADO!")
-            print("="*60 + "\n")
-        else:
-            if hasattr(self.trading_engine, 'set_auto_trading'):
-                self.trading_engine.set_auto_trading(False)
-            self.auto_trading_enabled = False
-            self.auto_trade_btn.config(text="INICIAR TRADING AUTOMATICO", bg='#aa5555')
-            self.auto_status_var.set("Trading: DESATIVADO")
-            print("\nTRADING AUTOMATICO PARADO!\n")
-    
-    def clear_console(self):
-        """Limpa o console"""
-        self.console_output.delete(1.0, tk.END)
-        print("Console limpo!")
-    
-    def refresh_all_data(self):
-        """Atualiza todos os dados"""
-        print("Atualizando todos os dados...")
-        if hasattr(self.data_fetcher, 'clear_cache'):
-            self.data_fetcher.clear_cache()
-        self.update_data_and_chart()
-    
-    def run_market_analysis(self):
-        """Executa análise de mercado"""
-        print("Executando analise de mercado...")
-        analysis = self.run_advanced_analysis_async()
-        self.update_market_analysis(analysis)
-        
-        # Exibir resumo no console
-        print(f"Tendencia: {analysis.get('trend', '---')}")
-        print(f"Score: {analysis.get('score', 0):.2f}")
-        print(f"Recomendacao: {analysis.get('recommendation', '---')}")
-    
-    def on_closing(self):
-        """Lida com o fechamento da aplicação"""
-        if messagebox.askokcancel("Sair", "Deseja realmente sair?"):
-            # Restaurar stdout
-            sys.stdout = sys.__stdout__
             
-            print("Encerrando a aplicacao...")
+            # 3. Restaurar stdout original
+            if hasattr(self, '_original_stdout'):
+                print("🔧 Restaurando stdout original...")
+                sys.stdout = self._original_stdout
             
-            # Parar threads
-            if self.trading_thread:
-                self.trading_thread.stop()
-                self.trading_thread.join(timeout=3)
+            # 4. Fechar janelas gráficas
+            if hasattr(self, 'root') and self.root:
+                print("🖼️  Fechando interface gráfica...")
+                try:
+                    self.root.quit()
+                except:
+                    pass
             
-            print("Aplicacao encerrada.")
-            self.root.destroy()
-    
-    def cleanup(self):
-        """Limpeza antes de sair"""
-        try:
-            if self.trading_thread:
-                self.trading_thread.stop()
-                self.trading_thread.join(timeout=2)
-        except:
-            pass
-
+            print("✅ Limpeza concluída com sucesso!")
+            
+        except Exception as e:
+            print(f"⚠️  Erro na limpeza: {e}")
 # Classes mock para testes
 class MockTradingEngine:
     def __init__(self):

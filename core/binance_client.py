@@ -238,3 +238,45 @@ class BinanceClient:
             await self.client.close_connection()
             self.connected = False
             logger.info("🔌 Conexão com Binance fechada")
+    
+    async def emergency_close_position(self, symbol: str) -> bool:
+        """Fechamento de emergência via API - último recurso"""
+        try:
+            logger.warning(f"🚨 TENTANDO FECHAMENTO DE EMERGÊNCIA PARA {symbol}")
+            
+            if not self.connected or not BINANCE_AVAILABLE:
+                logger.warning("🔧 Cliente simulado - fechamento simulado")
+                return True
+            
+            # Obter posição atual
+            account = await self.client.get_account()
+            position = None
+            
+            asset_name = symbol.replace('USDT', '')
+            for balance in account['balances']:
+                if balance['asset'] == asset_name:
+                    position = Decimal(balance['free'])
+                    break
+            
+            if position and position > Decimal('0'):
+                # Executar ordem de venda de mercado
+                order = await self.create_order(
+                    symbol=symbol,
+                    side='SELL',
+                    quantity=position,
+                    order_type='MARKET'
+                )
+                
+                if order and order.get('status') == 'FILLED':
+                    logger.info(f"✅ Fechamento de emergência executado: {position} {symbol}")
+                    return True
+                else:
+                    logger.error(f"❌ Falha no fechamento de emergência: {order}")
+                    return False
+            else:
+                logger.info(f"✅ Nenhuma posição em {symbol} para fechar")
+                return True
+                
+        except Exception as e:
+            logger.error(f"❌ Erro no fechamento de emergência: {e}")
+            return False

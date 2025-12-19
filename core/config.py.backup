@@ -1,0 +1,233 @@
+"""
+CONFIGURAÇÃO COMPLETA DO QUANTUM DOGE TRADING BOT
+TODOS OS ATRIBUTOS NECESSÁRIOS INCLUÍDOS
+"""
+
+import os
+from dotenv import load_dotenv
+
+# Carregar variáveis de ambiente
+load_dotenv()
+
+class TradingConfig:
+    """Configuração principal do sistema de trading"""
+    
+    # ======================
+    # CONFIGURAÇÕES GERAIS
+    # ======================
+    SYMBOL = "DOGEUSDT"
+    INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "1.0"))
+    TESTNET_MODE = os.getenv("TESTNET_MODE", "False").lower() == "true"
+    DEBUG_MODE = False
+
+    # ======================
+    # BINANCE API CONFIGURATIONS
+    # ======================
+    BINANCE_API_KEY = os.getenv("BINANCE_API_KEY", "")
+    BINANCE_API_SECRET = os.getenv("BINANCE_API_SECRET", "")
+    BINANCE_TESTNET_API_KEY = os.getenv("BINANCE_TESTNET_API_KEY", "")
+    BINANCE_TESTNET_API_SECRET = os.getenv("BINANCE_TESTNET_API_SECRET", "")
+
+    # ======================
+    # PROXY CONFIGURATIONS (se necessário)
+    # ======================
+    USE_PROXY = os.getenv("USE_PROXY", "False").lower() == "true"
+    PROXY_URL = os.getenv("PROXY_URL", "")
+    PROXY_USERNAME = os.getenv("PROXY_USERNAME", "")
+    PROXY_PASSWORD = os.getenv("PROXY_PASSWORD", "")
+    
+    # ======================
+    # TIMEFRAMES
+    # ======================
+    FAST_TIMEFRAME = "1m"    # Timeframe rápido para análise
+    SLOW_TIMEFRAME = "5m"    # Timeframe lento para confirmação
+    
+    # ======================
+    # CONFIGURAÇÕES DE ANÁLISE
+    # ======================
+    MIN_ANALYSIS_CANDLES = 20            # Número mínimo de candles para análise
+    MULTI_TIMEFRAME_CONFIRMATIONS = False  # Confirmações multi-timeframe
+    
+    # ======================
+    # INDICADORES TÉCNICOS
+    # ======================
+    EMA_FAST = 9   # Período da EMA rápida
+    EMA_SLOW = 21  # Período da EMA lenta
+    
+    # ======================
+    # RSI
+    # ======================
+    RSI_OVERSOLD = 35    # Limite inferior do RSI para oversold
+    RSI_OVERBOUGHT = 70  # Limite superior do RSI para overbought
+    
+    # ======================
+    # ESTRATÉGIA
+    # ======================
+    ENTRY_SCORE_THRESHOLD = 0.65  # Score mínimo para entrada
+    MIN_CONFIRMATIONS = 3         # Número mínimo de confirmações
+    
+    # ======================
+    # GESTÃO DE RISCO
+    # ======================
+    COOLDOWN_AFTER_LOSS_MINUTES = 5  # Tempo de espera após perda (minutos)
+    STOP_LOSS_ATR_MULTIPLIER = 1.5   # Multiplicador do ATR para stop loss
+    TAKE_PROFIT_ATR_MULTIPLIER = 2.0 # Multiplicador do ATR para take profit
+    MAX_POSITION_PERCENT = 0.7       # Percentual máximo do capital por trade
+    MAX_DAILY_LOSS_PERCENT = 0.15    # Perda diária máxima permitida (%)
+    
+    # ======================
+    # CONFIGURAÇÕES DE QUANTIDADE
+    # ======================
+    MIN_QTY = 100  # Quantidade mínima (aprox. $1 considerando DOGE ~$0.01)
+    MAX_DAILY_TRADES = int(os.getenv("MAX_DAILY_TRADES", "0"))  # 0 = SEM LIMITE
+    
+    # ======================
+    # CONFIGURAÇÕES AVANÇADAS
+    # ======================
+    USE_ADVANCED_FACTORS = True
+    USE_TWITTER_SENTIMENT = True
+    USE_FACTOR_OPTIMIZATION = True
+    
+    # ======================
+    # CONFIGURAÇÕES DE TEMPO
+    # ======================
+    ANALYSIS_INTERVAL_SECONDS = 5
+    DATA_FETCH_INTERVAL_SECONDS = 10
+    
+    # ======================
+    # CONFIGURAÇÕES DE API
+    # ======================
+    API_TIMEOUT = 10
+    API_RETRIES = 3
+    
+    # ======================
+    # CONFIGURAÇÕES DE LOGGING
+    # ======================
+    LOG_LEVEL = "INFO"
+    LOG_TO_FILE = True
+    LOG_MAX_BYTES = 10 * 1024 * 1024  # 10MB
+    LOG_BACKUP_COUNT = 5
+    
+    # ======================
+    # CONFIGURAÇÕES DE ORDENS
+    # ======================
+    ORDER_TIMEOUT_SECONDS = 30
+    MAX_ORDER_RETRIES = 3
+    SLIPPAGE_TOLERANCE = 0.001  # 0.1%
+    
+    # ======================
+    # CONFIGURAÇÕES DE MERCADO
+    # ======================
+    MARKET_DATA_LIMIT = 100
+    TICKER_UPDATE_INTERVAL = 1  # segundos
+    
+    # ======================
+    # CONFIGURAÇÕES DE PERFORMANCE
+    # ======================
+    PERFORMANCE_UPDATE_INTERVAL = 60  # segundos
+    METRICS_HISTORY_SIZE = 1000
+
+    # ======================
+    # CACHE CONFIGURATIONS
+    # ======================
+    CACHE_TTL = {'1m': 5, '5m': 30, '15m': 60, '1h': 300, '4h': 1800, '1d': 86400}  # Cache TTL em segundos por timeframe
+    CACHE_ENABLED = True  # Habilita cache de dados
+    MAX_CACHE_SIZE = 1000  # Número máximo de itens em cache
+
+    # ======================
+    # DATA_FETCHER CONFIGURATIONS
+    # ======================
+    DATA_FETCH_TIMEOUT = 10  # Timeout para fetch de dados em segundos
+    DATA_FETCH_MAX_RETRIES = 3  # Máximo de tentativas para fetch de dados
+    DATA_FETCH_RETRY_DELAY = 1  # Delay entre tentativas em segundos
+    OHLCV_LIMIT = 500  # Limite padrão de candles OHLCV
+
+    # ======================
+    # TRADING CONFIGURATIONS
+    # ======================
+    TRADING_ENABLED = True  # Habilita trading automático
+    MAX_SLIPPAGE_PERCENT = 0.1  # Slippage máximo permitido (%)
+    MIN_PROFIT_PERCENT = 0.5  # Lucro mínimo para fechar posição (%)
+    TRAILING_STOP_PERCENT = 1.0  # Percentual para trailing stop
+
+    # ======================
+    # RISK CONFIGURATIONS
+    # ======================
+    MAX_CONCURRENT_TRADES = 1  # Máximo de trades simultâneos
+    RISK_PER_TRADE_PERCENT = 2.0  # Risco máximo por trade (%)
+    MAX_DRAWDOWN_PERCENT = 20.0  # Drawdown máximo permitido (%)
+
+    # ======================
+    # STRATEGY CONFIGURATIONS
+    # ======================
+    STRATEGY_UPDATE_INTERVAL = 60  # Intervalo de atualização da estratégia (segundos)
+    SIGNAL_CONFIRMATION_PERIODS = 3  # Períodos para confirmação de sinal
+    MIN_VOLUME_RATIO = 1.5  # Razão de volume mínimo para confirmação
+    
+    def validate_config(self):
+        """Valida se todas as configurações necessárias estão presentes"""
+        required_attrs = [
+            # Configurações Gerais
+            "SYMBOL",
+            "INITIAL_CAPITAL",
+            "TESTNET_MODE",
+            "DEBUG_MODE",
+            # Timeframes
+            "FAST_TIMEFRAME",
+            "SLOW_TIMEFRAME",
+            # Análise
+            "MIN_ANALYSIS_CANDLES",
+            "MULTI_TIMEFRAME_CONFIRMATIONS",
+            # Indicadores
+            "EMA_FAST",
+            "EMA_SLOW",
+            # RSI
+            "RSI_OVERSOLD",
+            "RSI_OVERBOUGHT",
+            # Estratégia
+            "ENTRY_SCORE_THRESHOLD",
+            "MIN_CONFIRMATIONS",
+            # Risco
+            "COOLDOWN_AFTER_LOSS_MINUTES",
+            "STOP_LOSS_ATR_MULTIPLIER",
+            "TAKE_PROFIT_ATR_MULTIPLIER",
+            "MAX_POSITION_PERCENT",
+            "MAX_DAILY_LOSS_PERCENT",
+            # Quantidade
+            "MIN_QTY",
+            "MAX_DAILY_TRADES",
+            # Cache
+            "CACHE_TTL",
+            "CACHE_ENABLED",
+            # Binance API
+            "BINANCE_API_KEY",
+            "BINANCE_API_SECRET",
+        ]
+
+        missing = []
+        for attr in required_attrs:
+            if not hasattr(self, attr):
+                missing.append(attr)
+
+        if missing:
+            raise AttributeError(f"Configurações faltantes: {missing}")
+
+        return True
+# Instância da configuração para importação
+config = TradingConfig()
+
+# Executar validação ao importar
+try:
+    config.validate_config()
+    print("✅ Configuração validada com sucesso")
+except AttributeError as e:
+    print(f"⚠️ Aviso na configuração: {e}")
+
+if __name__ == "__main__":
+    print("📊 CONFIGURAÇÕES DO SISTEMA:")
+    attrs = [attr for attr in dir(config) if not attr.startswith('_') and not callable(getattr(config, attr))]
+    attrs.sort()
+    
+    for attr in attrs:
+        value = getattr(config, attr)
+        print(f"  {attr}: {value}")

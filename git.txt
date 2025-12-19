@@ -1,0 +1,2 @@
+git@github.com:Tedyzetaa/bottrade.git
+https://github.com/Tedyzetaa/bottrade.git

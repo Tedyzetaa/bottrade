@@ -1,0 +1,147 @@
+"""
+CONFIGURAÇÃO COMPLETA DO QUANTUM DOGE TRADING BOT
+Versão corrigida - Todos os atributos necessários presentes
+"""
+
+import os
+from dotenv import load_dotenv
+
+# Carregar variáveis de ambiente
+load_dotenv()
+
+class TradingConfig:
+    """Configuração principal do sistema de trading"""
+    
+    # ======================
+    # CONFIGURAÇÕES GERAIS
+    # ======================
+    SYMBOL = "DOGEUSDT"
+    INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "1.0"))
+    TESTNET_MODE = os.getenv("TESTNET_MODE", "False").lower() == "true"
+    DEBUG_MODE = False
+    
+    # ======================
+    # CONFIGURAÇÕES DE ANÁLISE
+    # ======================
+    MIN_ANALYSIS_CANDLES = 20  # Número mínimo de candles para análise
+    MULTI_TIMEFRAME_CONFIRMATIONS = False  # Confirmações multi-timeframe
+    
+    # ======================
+    # INDICADORES TÉCNICOS
+    # ======================
+    EMA_FAST = 9   # Período da EMA rápida
+    EMA_SLOW = 21  # Período da EMA lenta
+    
+    # ======================
+    # RSI
+    # ======================
+    RSI_OVERSOLD = 35    # Limite inferior do RSI para oversold
+    RSI_OVERBOUGHT = 70  # Limite superior do RSI para overbought
+    
+    # ======================
+    # ESTRATÉGIA
+    # ======================
+    ENTRY_SCORE_THRESHOLD = 0.65  # Score mínimo para entrada
+    MIN_CONFIRMATIONS = 3         # Número mínimo de confirmações
+    
+    # ======================
+    # GESTÃO DE RISCO
+    # ======================
+    COOLDOWN_AFTER_LOSS_MINUTES = 5  # Tempo de espera após perda (minutos)
+    STOP_LOSS_ATR_MULTIPLIER = 1.5   # Multiplicador do ATR para stop loss
+    TAKE_PROFIT_ATR_MULTIPLIER = 2.0 # Multiplicador do ATR para take profit
+    MAX_POSITION_PERCENT = 0.7       # Percentual máximo do capital por trade
+    MAX_DAILY_LOSS_PERCENT = 0.15    # Perda diária máxima permitida (%)
+    
+    # ======================
+    # CONFIGURAÇÕES DE QUANTIDADE
+    # ======================
+    MIN_QTY = 100  # Quantidade mínima (aprox. $1 considerando DOGE ~$0.01)
+    MAX_DAILY_TRADES = int(os.getenv("MAX_DAILY_TRADES", "0"))  # 0 = SEM LIMITE
+    
+    # ======================
+    # CONFIGURAÇÕES AVANÇADAS
+    # ======================
+    USE_ADVANCED_FACTORS = True
+    USE_TWITTER_SENTIMENT = True
+    USE_FACTOR_OPTIMIZATION = True
+    
+    # ======================
+    # CONFIGURAÇÕES DE TEMPO
+    # ======================
+    ANALYSIS_INTERVAL_SECONDS = 5
+    DATA_FETCH_INTERVAL_SECONDS = 10
+    
+    # ======================
+    # CONFIGURAÇÕES DE API
+    # ======================
+    API_TIMEOUT = 10
+    API_RETRIES = 3
+    
+    # ======================
+    # CONFIGURAÇÕES DE LOGGING
+    # ======================
+    LOG_LEVEL = "INFO"
+    LOG_TO_FILE = True
+    LOG_MAX_BYTES = 10 * 1024 * 1024  # 10MB
+    LOG_BACKUP_COUNT = 5
+    
+    # ======================
+    # CONFIGURAÇÕES DE ORDENS
+    # ======================
+    ORDER_TIMEOUT_SECONDS = 30
+    MAX_ORDER_RETRIES = 3
+    SLIPPAGE_TOLERANCE = 0.001  # 0.1%
+    
+    # ======================
+    # CONFIGURAÇÕES DE MERCADO
+    # ======================
+    MARKET_DATA_LIMIT = 100
+    TICKER_UPDATE_INTERVAL = 1  # segundos
+    
+    # ======================
+    # CONFIGURAÇÕES DE PERFORMANCE
+    # ======================
+    PERFORMANCE_UPDATE_INTERVAL = 60  # segundos
+    METRICS_HISTORY_SIZE = 1000
+
+
+    def validate_config(self):
+        """Valida se todas as configurações necessárias estão presentes"""
+        required_attrs = [
+            'MIN_ANALYSIS_CANDLES', 'EMA_FAST', 'EMA_SLOW', 'RSI_OVERSOLD',
+            'RSI_OVERBOUGHT', 'ENTRY_SCORE_THRESHOLD', 'MIN_CONFIRMATIONS',
+            'COOLDOWN_AFTER_LOSS_MINUTES', 'STOP_LOSS_ATR_MULTIPLIER',
+            'TAKE_PROFIT_ATR_MULTIPLIER', 'MAX_POSITION_PERCENT', 'MIN_QTY',
+            'MAX_DAILY_LOSS_PERCENT', 'DEBUG_MODE', 'MULTI_TIMEFRAME_CONFIRMATIONS'
+        ]
+        
+        missing = []
+        for attr in required_attrs:
+            if not hasattr(config, attr):
+                missing.append(attr)
+        
+        if missing:
+            raise AttributeError(f"Configurações faltantes: {missing}")
+        
+        return True
+
+
+# Executar validação ao importar
+# Instância da configuração para importação
+config = TradingConfig()
+
+# Validação da configuração
+try:
+    config.validate_config()
+    print("✅ Configuração validada com sucesso")
+except AttributeError as e:
+    print(f"⚠️ Aviso na configuração: {e}")
+
+if __name__ == "__main__":
+    print("📊 CONFIGURAÇÕES DO SISTEMA:")
+    for attr in dir(config):
+        if not attr.startswith('_'):
+            value = getattr(config, attr)
+            if not callable(value):
+                print(f"  {attr}: {value}")

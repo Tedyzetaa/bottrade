@@ -1,0 +1,11 @@
+{
+    "keywords": ["DOGE", "Dogecoin", "Elon Musk", "Musk", "#DOGE"],
+    "important_accounts": ["elonmusk", "cz_binance", "BillyM2k"],
+    "update_interval": 60,
+    "sentiment_thresholds": {
+        "extreme_bullish": 0.7,
+        "bullish": 0.3,
+        "bearish": -0.3,
+        "extreme_bearish": -0.7
+    }
+}

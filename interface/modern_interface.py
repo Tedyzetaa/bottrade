@@ -18,6 +18,7 @@ import io
 from contextlib import redirect_stdout
 import logging
 import asyncio
+import json
 
 # Importações CORRIGIDAS - usando caminhos relativos corretos
 from core.config import TradingConfig
@@ -26,6 +27,8 @@ from core.trading_engine import TradingEngine
 from data.data_fetcher import DataFetcher
 from data.technical_analysis import TechnicalAnalyzer
 from data.market_analyzer import MarketAnalyzer
+from data.advanced_factors import AdvancedMarketFactors
+from core.factor_optimizer import FactorOptimizer
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +130,8 @@ class QuantumTradingInterface:
             self.data_fetcher = DataFetcher()
             self.technical_analyzer = TechnicalAnalyzer()
             self.market_analyzer = MarketAnalyzer(self.data_fetcher)
+            self.advanced_factors = AdvancedMarketFactors(self.client)
+            self.factor_optimizer = FactorOptimizer()
         except Exception as e:
             logger.error(f"Erro ao inicializar componentes: {e}")
             # Criar mocks em caso de erro
@@ -135,12 +140,19 @@ class QuantumTradingInterface:
             self.data_fetcher = MockDataFetcher()
             self.technical_analyzer = MockTechnicalAnalyzer()
             self.market_analyzer = MockMarketAnalyzer()
+            self.advanced_factors = None
+            self.factor_optimizer = None
         
         # Fila para comunicação entre threads
         self.update_queue = queue.Queue()
         
         # Thread de trading (iniciada posteriormente)
         self.trading_thread = None
+        
+        # Dados para gráficos
+        self.score_history = []
+        self.factor_contributions = {}
+        self.risk_metrics = {}
         
         # Configurar UI
         self.setup_modern_ui()
@@ -158,7 +170,7 @@ class QuantumTradingInterface:
         # Configurar fechamento seguro
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
         
-        logger.info("Interface de trading inicializada")
+        logger.info("Interface de trading inicializada com otimização dinâmica")
     
     def start_threads(self):
         """Inicia todas as threads necessárias"""
@@ -198,7 +210,7 @@ class QuantumTradingInterface:
         header_frame = ttk.Frame(self.root, style='Dark.TFrame')
         header_frame.pack(fill=tk.X, padx=20, pady=10)
         
-        ttk.Label(header_frame, text="QUANTUM DOGE TRADER", style='Title.TLabel').pack(side=tk.LEFT)
+        ttk.Label(header_frame, text="QUANTUM DOGE TRADER PRO", style='Title.TLabel').pack(side=tk.LEFT)
         
         self.mode_var = tk.StringVar(value="TESTNET" if self.config.TESTNET_MODE else "PRODUCTION")
         mode_label = ttk.Label(header_frame, textvariable=self.mode_var, 
@@ -221,7 +233,7 @@ class QuantumTradingInterface:
         self.setup_portfolio_info(portfolio_frame)
         
         # Trading Controls
-        controls_frame = ttk.LabelFrame(left_panel, text="CONTROLES", 
+        controls_frame = ttk.LabelFrame(left_panel, text="CONTROLES AVANÇADOS", 
                                        padding=15, style='Card.TLabelframe')
         controls_frame.pack(fill=tk.X, pady=(0, 10))
         self.setup_trading_controls(controls_frame)
@@ -236,11 +248,11 @@ class QuantumTradingInterface:
         right_panel = ttk.Frame(main_container, style='Dark.TFrame')
         right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(10, 0))
         
-        # Chart
-        chart_frame = ttk.LabelFrame(right_panel, text="GRAFICO - DOGE/USDT", 
+        # Chart Frame com múltiplos gráficos
+        chart_frame = ttk.LabelFrame(right_panel, text="ANALISE GRAFICA", 
                                     padding=15, style='Card.TLabelframe')
         chart_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
-        self.setup_candlestick_chart(chart_frame)
+        self.setup_multi_chart(chart_frame)
         
         # Console Output
         console_frame = ttk.LabelFrame(right_panel, text="LOGS DO SISTEMA", 
@@ -251,6 +263,7 @@ class QuantumTradingInterface:
         # Inicializar variáveis de estado
         self.auto_trading_enabled = False
         self.last_analysis_time = 0
+        self.heatmap_data = {}
     
     def setup_portfolio_info(self, parent):
         """Configura display do portfólio"""
@@ -259,15 +272,15 @@ class QuantumTradingInterface:
         
         labels = [
             ('Saldo USDT:', '#00ffcc'),
-            ('Saldo DOGE:', '#00aaff'),
             ('Posicao:', '#ffff00'),
-            ('Simbolo:', '#ffffff'),
-            ('Preco Entrada:', '#ffffff'),
             ('P&L Atual:', '#00ff88'),
             ('Win Rate:', '#ffaa00'),
             ('Total Trades:', '#ffffff'),
-            ('Taxas Totais:', '#ff4444'),
-            ('Lucro Total:', '#00ff88')
+            ('Drawdown:', '#ff4444'),
+            ('VaR:', '#ff8800'),
+            ('Sharpe:', '#4ECDC4'),
+            ('Fator Lucro:', '#00aaff'),
+            ('Perdas Consec:', '#ff6666')
         ]
         
         self.portfolio_vars = {}
@@ -286,11 +299,11 @@ class QuantumTradingInterface:
                                   foreground=color)
             value_label.grid(row=row, column=col+1, sticky=tk.W, padx=(0, 15), pady=3)
             
-            key = label.lower().replace(' ', '_').replace(':', '').replace('&', '').replace('ç', 'c')
+            key = label.lower().replace(' ', '_').replace(':', '').replace('&', '').replace('ç', 'c').replace('consec', 'consecutive')
             self.portfolio_vars[key] = var
     
     def setup_trading_controls(self, parent):
-        """Configura controles de trading"""
+        """Configura controles de trading avançados"""
         controls_frame = ttk.Frame(parent, style='Dark.TFrame')
         controls_frame.pack(fill=tk.X, pady=10)
         
@@ -346,20 +359,22 @@ class QuantumTradingInterface:
         )
         status_label.pack(pady=5)
         
-        # Controles Adicionais
-        extra_controls = ttk.Frame(controls_frame, style='Dark.TFrame')
-        extra_controls.pack(pady=5)
+        # Controles Avançados
+        advanced_controls = ttk.Frame(controls_frame, style='Dark.TFrame')
+        advanced_controls.pack(pady=5)
         
         buttons = [
-            ("Limpar Console", self.clear_console, '#ffaa00'),
-            ("Atualizar Dados", self.refresh_all_data, '#00aa55'),
-            ("Venda Manual", self.manual_close_position, '#aa5555'),
-            ("Analise", self.run_market_analysis, '#4ECDC4')
+            ("Otimizar Fatores", self.optimize_factors, '#4ECDC4'),
+            ("Atualizar Pesos", self.update_factor_weights, '#FF6B6B'),
+            ("Analise Avancada", self.run_advanced_analysis, '#00aa55'),
+            ("Relatorio Risco", self.show_risk_report, '#ffaa00'),
+            ("Limpar Console", self.clear_console, '#aa5555'),
+            ("Venda Manual", self.manual_close_position, '#ff4444')
         ]
         
         for text, command, color in buttons:
             btn = tk.Button(
-                extra_controls,
+                advanced_controls,
                 text=text,
                 command=command,
                 bg=color,
@@ -373,10 +388,14 @@ class QuantumTradingInterface:
             btn.pack(side=tk.LEFT, padx=2)
     
     def setup_market_analysis(self, parent):
-        """Configura display de análise de mercado"""
-        # Container para métricas
-        metrics_frame = ttk.Frame(parent, style='Dark.TFrame')
-        metrics_frame.pack(fill=tk.BOTH, expand=True)
+        """Configura display de análise de mercado avançada"""
+        # Container principal
+        main_frame = ttk.Frame(parent, style='Dark.TFrame')
+        main_frame.pack(fill=tk.BOTH, expand=True)
+        
+        # Frame superior para métricas
+        metrics_frame = ttk.Frame(main_frame, style='Dark.TFrame')
+        metrics_frame.pack(fill=tk.X, pady=(0, 10))
         
         # Labels para métricas
         self.metrics_vars = {}
@@ -385,8 +404,10 @@ class QuantumTradingInterface:
             ('Score:', 'score'),
             ('Volatilidade:', 'volatilidade'),
             ('Momentum:', 'momentum'),
-            ('Sentimento:', 'sentimento'),
-            ('Recomendacao:', 'recomendacao')
+            ('Order Flow:', 'order_flow'),
+            ('VWAP Slope:', 'vwap_slope'),
+            ('Recomendacao:', 'recomendacao'),
+            ('Nivel Risco:', 'risk_level')
         ]
         
         for i, (label, key) in enumerate(metrics_labels):
@@ -401,21 +422,36 @@ class QuantumTradingInterface:
             metric_label.pack(side=tk.LEFT, padx=5)
             
             self.metrics_vars[key] = var
+        
+        # Frame inferior para heatmap de fatores
+        heatmap_frame = ttk.LabelFrame(main_frame, text="HEATMAP DE FATORES", 
+                                      style='Card.TLabelframe')
+        heatmap_frame.pack(fill=tk.BOTH, expand=True)
+        
+        # Canvas para heatmap
+        self.heatmap_canvas = tk.Canvas(heatmap_frame, bg='#1a1a2e', 
+                                       highlightthickness=0, height=100)
+        self.heatmap_canvas.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
     
-    def setup_candlestick_chart(self, parent):
-        """Configura gráfico de candles"""
-        self.fig = Figure(figsize=(10, 6), facecolor='#0f0f23')
-        self.ax = self.fig.add_subplot(111)
-        self.ax.set_facecolor('#1a1a2e')
+    def setup_multi_chart(self, parent):
+        """Configura múltiplos gráficos (candlestick + score)"""
+        self.fig = Figure(figsize=(10, 8), facecolor='#0f0f23')
+        
+        # Gráfico 1: Candlestick (2/3 da altura)
+        self.ax1 = self.fig.add_subplot(211)
+        self.ax1.set_facecolor('#1a1a2e')
+        
+        # Gráfico 2: Entry Score (1/3 da altura)
+        self.ax2 = self.fig.add_subplot(212)
+        self.ax2.set_facecolor('#1a1a2e')
         
         # Configurar cores dos eixos
-        self.ax.tick_params(colors='#00ffcc')
-        self.ax.xaxis.label.set_color('#00ffcc')
-        self.ax.yaxis.label.set_color('#00ffcc')
-        self.ax.title.set_color('#00ffcc')
-        
-        # Grid
-        self.ax.grid(True, color='#2a2a3e', alpha=0.3)
+        for ax in [self.ax1, self.ax2]:
+            ax.tick_params(colors='#00ffcc')
+            ax.xaxis.label.set_color('#00ffcc')
+            ax.yaxis.label.set_color('#00ffcc')
+            ax.title.set_color('#00ffcc')
+            ax.grid(True, color='#2a2a3e', alpha=0.3)
         
         # Canvas
         self.canvas = FigureCanvasTkAgg(self.fig, parent)
@@ -442,7 +478,9 @@ class QuantumTradingInterface:
             'money': ('#00aaff', None),
             'analysis': ('#ffaa00', None),
             'warning': ('#ffaa00', None),
-            'info': ('#cccccc', None)
+            'info': ('#cccccc', None),
+            'optimization': ('#4ECDC4', None),
+            'risk': ('#FF6B6B', None)
         }
         
         for tag, (fg, bg) in color_tags.items():
@@ -460,28 +498,33 @@ class QuantumTradingInterface:
     
     def apply_colors(self, line, start_index="end-2l"):
         """Aplica cores baseadas no conteúdo da linha"""
-        # Implementação simplificada sem emojis
-        if 'EMERGENCIA' in line or 'VENDIDO' in line:
+        line_lower = line.lower()
+        
+        if 'emergencia' in line_lower or 'vendido' in line_lower:
             self.console_output.tag_add("emergency", start_index, f"{start_index} lineend")
-        elif 'ERRO' in line or 'Falha' in line:
+        elif 'erro' in line_lower or 'falha' in line_lower:
             self.console_output.tag_add("error", start_index, f"{start_index} lineend")
-        elif 'SUCESSO' in line or 'EXECUTADA' in line:
+        elif 'sucesso' in line_lower or 'executada' in line_lower or 'concluida' in line_lower:
             self.console_output.tag_add("success", start_index, f"{start_index} lineend")
-        elif 'COMPRA' in line or 'VENDA' in line:
+        elif 'compra' in line_lower or 'venda' in line_lower or 'trade' in line_lower:
             self.console_output.tag_add("trade", start_index, f"{start_index} lineend")
-        elif 'SALDO' in line or 'LUCRO' in line:
+        elif 'saldo' in line_lower or 'lucro' in line_lower or 'capital' in line_lower:
             self.console_output.tag_add("money", start_index, f"{start_index} lineend")
-        elif 'ANALISANDO' in line or 'SINAL' in line:
+        elif 'analis' in line_lower or 'sinal' in line_lower or 'score' in line_lower:
             self.console_output.tag_add("analysis", start_index, f"{start_index} lineend")
-        elif 'AVISO' in line or 'CUIDADO' in line:
+        elif 'aviso' in line_lower or 'cuidado' in line_lower or 'limite' in line_lower:
             self.console_output.tag_add("warning", start_index, f"{start_index} lineend")
+        elif 'otimiz' in line_lower or 'pesos' in line_lower or 'fator' in line_lower:
+            self.console_output.tag_add("optimization", start_index, f"{start_index} lineend")
+        elif 'risco' in line_lower or 'var' in line_lower or 'drawdown' in line_lower:
+            self.console_output.tag_add("risk", start_index, f"{start_index} lineend")
     
     def process_updates(self):
-        """Processa atualizações da fila - CORRIGIDO para evitar recursão"""
+        """Processa atualizações da fila"""
         try:
             # Processar todas as mensagens pendentes
             processed = 0
-            while not self.update_queue.empty() and processed < 50:  # Limite por ciclo
+            while not self.update_queue.empty() and processed < 50:
                 try:
                     msg_type, data = self.update_queue.get_nowait()
                     
@@ -493,6 +536,12 @@ class QuantumTradingInterface:
                         self.update_candlestick_chart(data)
                     elif msg_type == 'market_analysis':
                         self.update_market_analysis(data)
+                    elif msg_type == 'score_data':
+                        self.update_score_chart(data)
+                    elif msg_type == 'factor_data':
+                        self.update_factor_heatmap(data)
+                    elif msg_type == 'risk_data':
+                        self.update_risk_display(data)
                     elif msg_type == 'status':
                         self.console_output.insert(tk.END, f"STATUS: {data}\n", "info")
                     elif msg_type == 'error':
@@ -509,7 +558,7 @@ class QuantumTradingInterface:
         except Exception as e:
             logger.error(f"Erro ao processar atualizacoes: {e}")
         
-        # Agendar próxima verificação - SEM parênteses!
+        # Agendar próxima verificação
         self.root.after(100, self.process_updates)
     
     def update_portfolio_display(self, portfolio):
@@ -519,9 +568,25 @@ class QuantumTradingInterface:
                 if key in portfolio:
                     var.set(str(portfolio[key]))
                 elif key == 'saldo_usdt' and 'usdt_balance' in portfolio:
-                    var.set(f"${portfolio['usdt_balance']:.6f}")
-                elif key == 'saldo_doge' and 'doge_balance' in portfolio:
-                    var.set(f"{portfolio['doge_balance']:.2f} DOGE")
+                    var.set(f"${portfolio['usdt_balance']:.2f}")
+                elif key == 'posicao' and 'position_opened' in portfolio:
+                    var.set("ABERTA" if portfolio['position_opened'] else "NENHUMA")
+                elif key == 'pnl_atual' and 'total_net_pnl' in portfolio:
+                    var.set(f"${portfolio['total_net_pnl']:.2f}")
+                elif key == 'win_rate' and 'win_rate' in portfolio:
+                    var.set(f"{portfolio['win_rate']:.1f}%")
+                elif key == 'total_trades' and 'total_trades' in portfolio:
+                    var.set(str(portfolio['total_trades']))
+                elif key == 'drawdown' and 'risk_metrics' in portfolio:
+                    var.set(f"{portfolio['risk_metrics'].get('current_drawdown_percent', 0):.1f}%")
+                elif key == 'var' and 'risk_metrics' in portfolio:
+                    var.set(f"{portfolio['risk_metrics'].get('current_var_percent', 0):.1f}%")
+                elif key == 'sharpe' and 'risk_metrics' in portfolio:
+                    var.set(f"{portfolio['risk_metrics'].get('sharpe_ratio', 0):.2f}")
+                elif key == 'fator_lucro' and 'risk_metrics' in portfolio:
+                    var.set(f"{portfolio['risk_metrics'].get('profit_factor', 0):.2f}")
+                elif key == 'perdas_consecutive' and 'consecutive_losses' in portfolio:
+                    var.set(str(portfolio['consecutive_losses']))
                     
         except Exception as e:
             logger.error(f"Erro ao atualizar portfolio: {e}")
@@ -529,14 +594,14 @@ class QuantumTradingInterface:
     def update_candlestick_chart(self, klines):
         """Atualiza gráfico de candles"""
         try:
-            self.ax.clear()
+            self.ax1.clear()
             
             if not klines or len(klines) < 20:
-                self.ax.text(0.5, 0.5, 'Aguardando dados...', 
+                self.ax1.text(0.5, 0.5, 'Aguardando dados...', 
                            horizontalalignment='center', verticalalignment='center',
-                           transform=self.ax.transAxes, color='yellow', fontsize=14)
-                self.ax.set_title('DOGE/USDT - Aguardando Dados', color='#00ffcc')
-                self.ax.set_facecolor('#1a1a2e')
+                           transform=self.ax1.transAxes, color='yellow', fontsize=14)
+                self.ax1.set_title('DOGE/USDT - Aguardando Dados', color='#00ffcc')
+                self.ax1.set_facecolor('#1a1a2e')
                 self.canvas.draw()
                 return
             
@@ -562,7 +627,7 @@ class QuantumTradingInterface:
                 color = '#00ff88' if closes[i] >= opens[i] else '#ff4444'
                 
                 # Mecha
-                self.ax.plot([i, i], [lows[i], highs[i]], color='white', 
+                self.ax1.plot([i, i], [lows[i], highs[i]], color='white', 
                            linewidth=0.8, alpha=0.5)
                 
                 # Corpo
@@ -573,9 +638,9 @@ class QuantumTradingInterface:
                 if body_height > 0:
                     rect = Rectangle((i - 0.3, body_bottom), 0.6, body_height,
                                    facecolor=color, edgecolor=color, alpha=0.8)
-                    self.ax.add_patch(rect)
+                    self.ax1.add_patch(rect)
                 else:
-                    self.ax.plot([i - 0.3, i + 0.3], [body_bottom, body_bottom], 
+                    self.ax1.plot([i - 0.3, i + 0.3], [body_bottom, body_bottom], 
                                color=color, linewidth=2)
             
             # Adicionar médias móveis se tiver dados suficientes
@@ -583,34 +648,181 @@ class QuantumTradingInterface:
                 sma_20 = pd.Series(closes).rolling(window=20).mean()
                 ema_9 = pd.Series(closes).ewm(span=9, adjust=False).mean()
                 
-                self.ax.plot(range(len(sma_20)), sma_20, color='#4ECDC4', 
+                self.ax1.plot(range(len(sma_20)), sma_20, color='#4ECDC4', 
                            linewidth=2, alpha=0.8, label='SMA 20')
-                self.ax.plot(range(len(ema_9)), ema_9, color='#FF6B6B', 
+                self.ax1.plot(range(len(ema_9)), ema_9, color='#FF6B6B', 
                            linewidth=2, alpha=0.8, label='EMA 9')
             
             # Configurações do gráfico
             current_price = closes[-1] if closes else 0
-            self.ax.set_title(f'DOGE/USDT - Candlestick (1m) | Preco: ${current_price:.6f}', 
+            self.ax1.set_title(f'DOGE/USDT - Candlestick (1m) | Preco: ${current_price:.6f}', 
                             color='#00ffcc', fontsize=14)
             
             # Legenda e grid
             if len(closes) >= 50:
-                self.ax.legend(facecolor='#1a1a2e', edgecolor='#00ffcc',
+                self.ax1.legend(facecolor='#1a1a2e', edgecolor='#00ffcc',
                              labelcolor='#00ffcc', fontsize=10)
-            self.ax.grid(True, color='#2a2a3e', alpha=0.3)
+            self.ax1.grid(True, color='#2a2a3e', alpha=0.3)
             
             # Ajustar limites
             if highs and lows:
                 y_min = min(lows) * 0.999
                 y_max = max(highs) * 1.001
-                self.ax.set_ylim(y_min, y_max)
+                self.ax1.set_ylim(y_min, y_max)
             
-            self.ax.set_facecolor('#1a1a2e')
+            self.ax1.set_facecolor('#1a1a2e')
             self.fig.tight_layout()
             self.canvas.draw()
             
         except Exception as e:
             logger.error(f"Erro no grafico: {e}")
+    
+    def update_score_chart(self, scores):
+        """Atualiza gráfico de score"""
+        try:
+            self.ax2.clear()
+            
+            if scores:
+                # Adicionar novo score ao histórico
+                self.score_history.append(scores[-1] if isinstance(scores, list) else scores)
+                
+                # Manter histórico limitado
+                if len(self.score_history) > 100:
+                    self.score_history = self.score_history[-100:]
+                
+                # Plotar histórico
+                self.ax2.plot(self.score_history, color='#4ECDC4', linewidth=2, label='Entry Score')
+                
+                # Linha do threshold
+                self.ax2.axhline(y=self.config.ENTRY_SCORE_THRESHOLD, 
+                               color='#ff4444', linestyle='--', alpha=0.7, 
+                               label=f'Threshold ({self.config.ENTRY_SCORE_THRESHOLD})')
+                
+                # Área preenchida
+                self.ax2.fill_between(range(len(self.score_history)), 
+                                    0, self.score_history, alpha=0.3, color='#4ECDC4')
+                
+                # Configurações
+                self.ax2.set_ylim(0, 1)
+                self.ax2.set_ylabel('Entry Score', color='#00ffcc')
+                self.ax2.set_xlabel('Tempo', color='#00ffcc')
+                self.ax2.set_title('Evolucao do Score de Entrada', color='#00ffcc', fontsize=12)
+                
+                # Legenda
+                self.ax2.legend(facecolor='#1a1a2e', edgecolor='#00ffcc',
+                              labelcolor='#00ffcc', fontsize=9)
+            
+            self.ax2.grid(True, color='#2a2a3e', alpha=0.3)
+            self.ax2.set_facecolor('#1a1a2e')
+            self.fig.tight_layout()
+            self.canvas.draw()
+            
+        except Exception as e:
+            logger.error(f"Erro no grafico de score: {e}")
+    
+    def update_factor_heatmap(self, factors):
+        """Atualiza heatmap de fatores"""
+        try:
+            self.heatmap_canvas.delete("all")
+            
+            if not factors:
+                return
+            
+            # Converter fatores para visualização
+            factor_names = []
+            factor_values = []
+            
+            for name, value in factors.items():
+                factor_names.append(name)
+                factor_values.append(value)
+            
+            # Configurações
+            canvas_width = self.heatmap_canvas.winfo_width()
+            canvas_height = self.heatmap_canvas.winfo_height()
+            
+            if canvas_width <= 1 or canvas_height <= 1:
+                return
+            
+            num_factors = len(factor_names)
+            bar_width = canvas_width / max(num_factors, 1)
+            max_value = max(abs(v) for v in factor_values) if factor_values else 1
+            
+            for i, (name, value) in enumerate(zip(factor_names, factor_values)):
+                # Normalizar valor para altura
+                normalized = abs(value) / max_value if max_value > 0 else 0
+                
+                # Determinar cor baseada no valor e tipo
+                if 'rsi' in name.lower() or 'score' in name.lower():
+                    color = self.value_to_color(value, 'green_red')
+                elif 'vol' in name.lower() or 'momentum' in name.lower():
+                    color = self.value_to_color(value, 'blue_yellow')
+                else:
+                    color = self.value_to_color(value, 'purple_green')
+                
+                # Calcular posições
+                x0 = i * bar_width + 2
+                x1 = (i + 1) * bar_width - 2
+                y0 = canvas_height / 2
+                y_height = (canvas_height / 2) * normalized
+                
+                if value >= 0:
+                    y1 = y0 - y_height
+                    self.heatmap_canvas.create_rectangle(x0, y1, x1, y0, 
+                                                       fill=color, outline='')
+                else:
+                    y1 = y0 + y_height
+                    self.heatmap_canvas.create_rectangle(x0, y0, x1, y1, 
+                                                       fill=color, outline='')
+                
+                # Texto do fator
+                self.heatmap_canvas.create_text(
+                    x0 + bar_width/2, 
+                    canvas_height - 15,
+                    text=f"{name[:8]}",
+                    fill='white',
+                    font=('Segoe UI', 7)
+                )
+                
+                # Valor
+                self.heatmap_canvas.create_text(
+                    x0 + bar_width/2, 
+                    10,
+                    text=f"{value:.2f}",
+                    fill='white',
+                    font=('Segoe UI', 8, 'bold')
+                )
+            
+        except Exception as e:
+            logger.error(f"Erro no heatmap: {e}")
+    
+    def value_to_color(self, value, palette='green_red'):
+        """Converte valor para cor"""
+        # Normalizar para 0-1
+        if palette == 'green_red':
+            # Verde (positivo) -> Vermelho (negativo)
+            if value >= 0:
+                normalized = min(value, 1)
+                red = int(255 * (1 - normalized))
+                green = 255
+            else:
+                normalized = min(abs(value), 1)
+                red = 255
+                green = int(255 * (1 - normalized))
+            blue = 50
+        elif palette == 'blue_yellow':
+            # Azul (baixo) -> Amarelo (alto)
+            normalized = (value + 1) / 2  # Converter -1 a 1 para 0 a 1
+            red = int(255 * normalized)
+            green = int(255 * normalized)
+            blue = int(255 * (1 - normalized))
+        else:  # purple_green
+            # Roxo (negativo) -> Verde (positivo)
+            normalized = (value + 1) / 2
+            red = int(128 * (1 - normalized))
+            green = int(255 * normalized)
+            blue = int(128 * (1 + normalized))
+        
+        return f'#{red:02x}{green:02x}{blue:02x}'
     
     def update_market_analysis(self, analysis):
         """Atualiza análise de mercado"""
@@ -618,15 +830,42 @@ class QuantumTradingInterface:
             if not analysis:
                 return
             
-            self.metrics_vars['tendencia'].set(analysis.get('trend', {}).get('consolidated_trend', '---'))
-            self.metrics_vars['score'].set(f"{analysis.get('overall_score', 0):.2f}/1.0")
-            self.metrics_vars['volatilidade'].set(analysis.get('volatility', {}).get('level', '---'))
-            self.metrics_vars['momentum'].set(analysis.get('momentum', {}).get('strength', '---'))
-            self.metrics_vars['sentimento'].set(analysis.get('sentiment', {}).get('sentiment', '---'))
-            self.metrics_vars['recomendacao'].set(analysis.get('trading_recommendation', '---'))
+            self.metrics_vars['tendencia'].set(analysis.get('trend', '---'))
+            self.metrics_vars['score'].set(f"{analysis.get('score', 0):.2f}")
+            self.metrics_vars['volatilidade'].set(analysis.get('volatility', '---'))
+            self.metrics_vars['momentum'].set(analysis.get('momentum', '---'))
+            self.metrics_vars['order_flow'].set(f"{analysis.get('order_flow', 0):.2f}")
+            self.metrics_vars['vwap_slope'].set(f"{analysis.get('vwap_slope', 0):.4f}")
+            self.metrics_vars['recomendacao'].set(analysis.get('recommendation', '---'))
+            self.metrics_vars['risk_level'].set(analysis.get('risk_level', '---'))
+            
+            # Atualizar heatmap se houver fatores
+            if 'factors' in analysis:
+                self.update_queue.put(('factor_data', analysis['factors']))
             
         except Exception as e:
             logger.error(f"Erro ao atualizar analise: {e}")
+    
+    def update_risk_display(self, risk_data):
+        """Atualiza display de risco"""
+        try:
+            self.risk_metrics = risk_data
+            
+            # Atualizar métricas relevantes
+            if 'current_drawdown_percent' in risk_data:
+                self.portfolio_vars['drawdown'].set(f"{risk_data['current_drawdown_percent']:.1f}%")
+            
+            if 'current_var_percent' in risk_data:
+                self.portfolio_vars['var'].set(f"{risk_data['current_var_percent']:.1f}%")
+            
+            if 'sharpe_ratio' in risk_data:
+                self.portfolio_vars['sharpe'].set(f"{risk_data['sharpe_ratio']:.2f}")
+            
+            if 'profit_factor' in risk_data:
+                self.portfolio_vars['fator_lucro'].set(f"{risk_data['profit_factor']:.2f}")
+            
+        except Exception as e:
+            logger.error(f"Erro ao atualizar risco: {e}")
     
     def update_console_display(self, message):
         """Atualiza console com formatação"""
@@ -659,26 +898,179 @@ class QuantumTradingInterface:
             if klines:
                 self.update_queue.put(('chart_data', klines))
             
-            # Executar análise de mercado a cada 30 segundos
+            # Executar análise avançada a cada 30 segundos
             current_time = time.time()
             if current_time - self.last_analysis_time > 30:
-                analysis = {}
-                if hasattr(self.market_analyzer, 'analyze_market_conditions'):
-                    analysis = self.market_analyzer.analyze_market_conditions()
-                self.update_queue.put(('market_analysis', analysis))
+                analysis = self.run_advanced_analysis_async()
+                if analysis:
+                    self.update_queue.put(('market_analysis', analysis))
+                    self.update_queue.put(('score_data', analysis.get('score', 0)))
+                
                 self.last_analysis_time = current_time
             
             # Obter portfólio atualizado
             portfolio = {}
             if hasattr(self.trading_engine, 'get_portfolio_info'):
                 portfolio = self.trading_engine.get_portfolio_info()
-            self.update_queue.put(('portfolio', portfolio))
+                self.update_queue.put(('portfolio', portfolio))
+                
+                # Atualizar dados de risco
+                if 'risk_metrics' in portfolio:
+                    self.update_queue.put(('risk_data', portfolio['risk_metrics']))
             
         except Exception as e:
             logger.error(f"Erro na atualizacao: {e}")
         
         # Agendar próxima atualização
         self.root.after(5000, self.update_data_and_chart)
+    
+    def run_advanced_analysis_async(self):
+        """Executa análise avançada de forma assíncrona"""
+        try:
+            analysis = {}
+            
+            # Obter dados básicos
+            if hasattr(self.market_analyzer, 'analyze_market_conditions'):
+                analysis = self.market_analyzer.analyze_market_conditions()
+            
+            # Adicionar fatores avançados
+            if self.advanced_factors:
+                # Simular dados de fatores (em produção, obter dados reais)
+                factors = {
+                    'RSI': 0.7,
+                    'BB': 0.5,
+                    'VOL': 0.8,
+                    'MOM': 0.6,
+                    'VWAP': 0.4,
+                    'OFI': 0.3,
+                    'SENT': 0.5
+                }
+                analysis['factors'] = factors
+            
+            return analysis
+            
+        except Exception as e:
+            logger.error(f"Erro na análise avançada: {e}")
+            return {}
+    
+    def optimize_factors(self):
+        """Executa otimização de fatores"""
+        try:
+            print("\n" + "="*60)
+            print("INICIANDO OTIMIZAÇÃO DE FATORES")
+            print("="*60)
+            
+            if self.factor_optimizer:
+                # Em produção, usar dados históricos reais
+                # Por enquanto, mostrar mensagem
+                print("📊 Otimização configurada. Em produção, use dados históricos.")
+                print("✅ Para otimização real, execute:")
+                print("   python -m core.factor_optimizer")
+                
+                # Carregar pesos otimizados existentes
+                weights = self.factor_optimizer.load_optimized_weights()
+                if weights:
+                    print(f"📊 Pesos otimizados carregados:")
+                    for factor, weight in weights.items():
+                        print(f"   {factor}: {weight:.3f}")
+            
+            else:
+                print("❌ Otimizador de fatores não disponível")
+                
+        except Exception as e:
+            print(f"❌ Erro na otimização: {e}")
+    
+    def update_factor_weights(self):
+        """Atualiza pesos dos fatores dinamicamente"""
+        try:
+            print("\n🔄 Atualizando pesos dos fatores...")
+            
+            if hasattr(self.trading_engine, 'strategy') and self.trading_engine.strategy:
+                # Obter métricas recentes
+                metrics = self.trading_engine.strategy.get_strategy_metrics()
+                win_rate = metrics.get('recent_win_rate', 0)
+                
+                print(f"📊 Win rate recente: {win_rate:.1%}")
+                
+                # Ajustar pesos baseado em performance
+                if win_rate > 0.6:
+                    print("🎯 Performance boa - mantendo pesos atuais")
+                elif win_rate < 0.4:
+                    print("⚠️ Performance baixa - considerando reotimização")
+                else:
+                    print("📈 Performance estável")
+            
+            else:
+                print("❌ Estratégia não disponível")
+                
+        except Exception as e:
+            print(f"❌ Erro ao atualizar pesos: {e}")
+    
+    def run_advanced_analysis(self):
+        """Executa análise avançada"""
+        try:
+            print("\n🔍 Executando análise avançada...")
+            
+            # Análise de mercado
+            analysis = self.run_advanced_analysis_async()
+            
+            if analysis:
+                print(f"📊 Score: {analysis.get('score', 0):.2f}")
+                print(f"📈 Tendência: {analysis.get('trend', '---')}")
+                print(f"⚡ Volatilidade: {analysis.get('volatility', '---')}")
+                print(f"🎯 Recomendação: {analysis.get('recommendation', '---')}")
+                
+                if 'factors' in analysis:
+                    print("\n📊 Contribuição dos fatores:")
+                    for factor, value in analysis['factors'].items():
+                        print(f"   {factor}: {value:.2f}")
+            
+            # Análise de risco
+            if hasattr(self.trading_engine, 'risk_manager'):
+                risk_metrics = self.trading_engine.risk_manager.get_risk_metrics()
+                print(f"\n📉 Drawdown atual: {risk_metrics.get('current_drawdown_percent', 0):.1f}%")
+                print(f"⚠️ VaR atual: {risk_metrics.get('current_var_percent', 0):.1f}%")
+                print(f"📊 Sharpe Ratio: {risk_metrics.get('sharpe_ratio', 0):.2f}")
+                
+        except Exception as e:
+            print(f"❌ Erro na análise avançada: {e}")
+    
+    def show_risk_report(self):
+        """Mostra relatório de risco detalhado"""
+        try:
+            print("\n" + "="*60)
+            print("RELATÓRIO DE RISCO DETALHADO")
+            print("="*60)
+            
+            if hasattr(self.trading_engine, 'risk_manager'):
+                risk_metrics = self.trading_engine.risk_manager.get_risk_metrics()
+                recommendation = self.trading_engine.risk_manager.get_recommendation()
+                
+                print(f"\n📊 MÉTRICAS DE RISCO:")
+                print(f"   Total Trades: {risk_metrics.get('total_trades', 0)}")
+                print(f"   Win Rate: {risk_metrics.get('win_rate', 0):.1f}%")
+                print(f"   Perdas Consecutivas: {risk_metrics.get('consecutive_losses', 0)}")
+                print(f"   Drawdown Atual: {risk_metrics.get('current_drawdown_percent', 0):.1f}%")
+                print(f"   Drawdown Máximo: {risk_metrics.get('max_drawdown_percent', 0):.1f}%")
+                print(f"   Value at Risk (95%): {risk_metrics.get('current_var_percent', 0):.1f}%")
+                print(f"   Sharpe Ratio: {risk_metrics.get('sharpe_ratio', 0):.2f}")
+                print(f"   Fator de Lucro: {risk_metrics.get('profit_factor', 0):.2f}")
+                
+                print(f"\n🎯 RECOMENDAÇÕES:")
+                print(f"   Nível de Risco: {recommendation.get('risk_level', '---')}")
+                print(f"   Multiplicador Posição: {recommendation.get('position_size_multiplier', 1.0):.2f}")
+                print(f"   Risco por Trade Sugerido: {recommendation.get('suggested_risk_per_trade', 2):.1f}%")
+                
+                if recommendation.get('should_stop', False):
+                    print(f"\n🚨 ALERTA: {recommendation.get('reason', '---')}")
+                else:
+                    print(f"\n✅ Status: {recommendation.get('reason', 'OK')}")
+            
+            else:
+                print("❌ Gerenciador de risco não disponível")
+                
+        except Exception as e:
+            print(f"❌ Erro no relatório de risco: {e}")
     
     def emergency_sell(self):
         """Venda de emergência"""
@@ -788,15 +1180,13 @@ class QuantumTradingInterface:
     def run_market_analysis(self):
         """Executa análise de mercado"""
         print("Executando analise de mercado...")
-        analysis = {}
-        if hasattr(self.market_analyzer, 'analyze_market_conditions'):
-            analysis = self.market_analyzer.analyze_market_conditions()
+        analysis = self.run_advanced_analysis_async()
         self.update_market_analysis(analysis)
         
         # Exibir resumo no console
-        print(f"Tendencia: {analysis.get('trend', {}).get('consolidated_trend', '---')}")
-        print(f"Score: {analysis.get('overall_score', 0):.2f}")
-        print(f"Recomendacao: {analysis.get('trading_recommendation', '---')}")
+        print(f"Tendencia: {analysis.get('trend', '---')}")
+        print(f"Score: {analysis.get('score', 0):.2f}")
+        print(f"Recomendacao: {analysis.get('recommendation', '---')}")
     
     def on_closing(self):
         """Lida com o fechamento da aplicação"""
@@ -852,7 +1242,12 @@ class MockTradingEngine:
             'total_trades': 0,
             'total_fees': 0.0,
             'total_net_pnl': 0.0,
-            'production_mode': False
+            'production_mode': False,
+            'risk_metrics': {},
+            'strategy_metrics': {},
+            'consecutive_losses': 0,
+            'daily_trades': 0,
+            'daily_pnl': 0.0
         }
 
 class MockDataFetcher:

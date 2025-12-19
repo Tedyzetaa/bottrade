@@ -6,20 +6,52 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Any
 import logging
 from scipy import stats
+import asyncio
+import json
 
 logger = logging.getLogger(__name__)
 
 class QuantumDogeStrategy:
     """Estratégia quantitativa avançada para DOGE/USDT"""
     
-    def __init__(self):
-        from config import Config
+    def __init__(self, binance_client=None):
+        # Import corrigido para usar config do core.config
+        try:
+            # Tenta importar do core.config
+            from core.config import config as Config
+        except ImportError:
+            # Fallback: se não conseguir, tenta importar localmente
+            try:
+                from config import Config
+            except ImportError:
+                # Último fallback: cria uma configuração mínima
+                class Config:
+                    SYMBOL = "DOGEUSDT"
+                    INITIAL_CAPITAL = 4.0
+                    TESTNET_MODE = False
+                    EMA_FAST = 9
+                    EMA_SLOW = 21
+                    RSI_OVERSOLD = 35
+                    RSI_OVERBOUGHT = 70
+                    MIN_ANALYSIS_CANDLES = 20
+                    ENTRY_SCORE_THRESHOLD = 0.65
+                    MIN_CONFIRMATIONS = 3
+                    COOLDOWN_AFTER_LOSS_MINUTES = 5
+                    STOP_LOSS_ATR_MULTIPLIER = 1.5
+                    TAKE_PROFIT_ATR_MULTIPLIER = 2.0
+                    MAX_POSITION_PERCENT = 0.7
+                    MIN_QTY = 10
+                    MAX_DAILY_TRADES = 10
+                    MAX_DAILY_LOSS_PERCENT = 0.15
+                    DEBUG_MODE = False
+                    MULTI_TIMEFRAME_CONFIRMATIONS = False
         
         self.config = Config
         self.symbol = Config.SYMBOL
+        self.client = binance_client
         
         # Estado da estratégia
         self.last_signal = 'HOLD'
@@ -36,8 +68,80 @@ class QuantumDogeStrategy:
         self.total_signals = 0
         self.valid_signals = 0
         
-        logger.info("🚀 Quantum Doge Strategy inicializada")
-    
+        # Fatores avançados
+        try:
+            from data.advanced_factors import AdvancedMarketFactors
+            self.advanced_factors = AdvancedMarketFactors(binance_client)
+        except ImportError:
+            logger.warning("AdvancedMarketFactors não disponível")
+            self.advanced_factors = None
+        
+        # Otimizador de fatores
+        try:
+            from core.factor_optimizer import FactorOptimizer
+            self.factor_optimizer = FactorOptimizer()
+            self.current_weights = self.factor_optimizer.get_current_weights()
+        except ImportError:
+            logger.warning("FactorOptimizer não disponível")
+            self.factor_optimizer = None
+            self.current_weights = {
+                'rsi': 0.25,
+                'bb': 0.20,
+                'volume': 0.20,
+                'momentum': 0.15,
+                'ema_slope': 0.10,
+                'vwap_distance': 0.10,
+                'vwap_slope': 0.05,
+                'order_flow': 0.05,
+                'sentiment': 0.05
+            }
+        
+        # Multi-timeframe analysis
+        self.multi_timeframe_signals = {}
+        
+        # Performance history
+        self.trade_history = []
+        self.recent_performance = []
+        
+        # Twitter Sentiment Integration
+        try:
+            from data.twitter_monitor import TwitterMonitor
+            from core.factor_optimizer import TwitterSentimentAnalyzer
+
+            self.twitter_monitor = TwitterMonitor(self.config)
+            self.sentiment_analyzer = TwitterSentimentAnalyzer(self.twitter_monitor)
+
+            # Iniciar monitoramento em uma thread separada para evitar problemas com asyncio
+            self.start_twitter_monitor_in_thread()
+
+            logger.info("✅ Twitter Sentiment Monitor integrado")
+        except ImportError as e:
+            logger.warning(f"Twitter Monitor não disponível: {e}")
+            self.twitter_monitor = None
+            self.sentiment_analyzer = None
+
+        logger.info("🚀 Quantum Doge Strategy inicializada com fatores dinâmicos")
+        logger.info(f"📊 Pesos iniciais: {self.current_weights}")
+
+    def start_twitter_monitor_in_thread(self):
+        """Inicia o monitor do Twitter em uma thread separada"""
+        if self.twitter_monitor:
+            import threading
+            import asyncio
+
+            def run_monitor():
+                """Função para rodar o monitor em thread separada"""
+                try:
+                    loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
+                    loop.run_until_complete(self.twitter_monitor.continuous_monitoring())
+                except Exception as e:
+                    logger.error(f"❌ Erro no monitor do Twitter: {e}")
+
+            monitor_thread = threading.Thread(target=run_monitor, daemon=True, name="TwitterMonitor")
+            monitor_thread.start()
+            logger.info("✅ Thread do Twitter Monitor iniciada")
+
     def _get_cached_analysis(self, symbol: str, timeframe: str) -> Optional[pd.DataFrame]:
         """Obtém análise do cache se disponível"""
         cache_key = f"{symbol}_{timeframe}"
@@ -56,6 +160,47 @@ class QuantumDogeStrategy:
             'data': data,
             'timestamp': time.time()
         }
+    
+    async def calculate_advanced_factors(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Calcula fatores avançados de mercado"""
+        if self.advanced_factors is None:
+            return df
+        
+        try:
+            # Obter dados do order book
+            order_book = None
+            if self.client:
+                order_book = await self.advanced_factors.fetch_order_book(self.symbol)
+            
+            # Calcular todos os fatores avançados
+            df = self.advanced_factors.calculate_all_factors(df, order_book)
+            
+            # Adicionar fatores calculados
+            if order_book:
+                # Order flow imbalance
+                ofi_result = self.advanced_factors.calculate_order_flow_imbalance(
+                    order_book.get('bids', []),
+                    order_book.get('asks', [])
+                )
+                df['order_flow_imbalance'] = ofi_result.get('weighted_imbalance', 0)
+                
+                # Market microstructure
+                microstructure = self.advanced_factors.calculate_market_microstructure(
+                    order_book.get('bids', []),
+                    order_book.get('asks', [])
+                )
+                df['market_depth'] = microstructure.get('total_depth', 0)
+                df['price_impact'] = microstructure.get('price_impact', 0)
+            
+            # Sentiment score (simulado)
+            sentiment = await self.advanced_factors.get_sentiment_score()
+            df['sentiment_score'] = sentiment
+            
+            return df
+            
+        except Exception as e:
+            logger.error(f"❌ Erro no cálculo de fatores avançados: {e}")
+            return df
     
     def calculate_indicators(self, klines_data: List, timeframe: str = '1m') -> Optional[pd.DataFrame]:
         """
@@ -96,12 +241,12 @@ class QuantumDogeStrategy:
             
             # EMAs (rápida e lenta)
             df['ema_fast'] = df['close'].ewm(
-                span=self.config.EMA_FAST_PERIOD, 
+                span=self.config.EMA_FAST, 
                 adjust=False
             ).mean()
             
             df['ema_slow'] = df['close'].ewm(
-                span=self.config.EMA_SLOW_PERIOD, 
+                span=self.config.EMA_SLOW, 
                 adjust=False
             ).mean()
             
@@ -189,26 +334,34 @@ class QuantumDogeStrategy:
             )
             
             # ======================
-            # 6. SINAIS DE ENTRADA
+            # 6. SINAIS DE ENTRADA (atualizado com pesos dinâmicos)
             # ======================
             
-            # Confluência de sinais
+            # Confluência de sinais usando pesos dinâmicos
             df['signal_strength'] = 0
             
             # RSI oversold com confirmação
-            df.loc[df['rsi'] < self.config.RSI_OVERSOLD_THRESHOLD, 'signal_strength'] += 1
+            rsi_weight = self.current_weights.get('rsi', 0.25)
+            df.loc[df['rsi'] < self.config.RSI_OVERSOLD, 'signal_strength'] += rsi_weight
             
             # Preço abaixo da banda inferior de Bollinger
-            df.loc[df['close'] < df['bb_lower'], 'signal_strength'] += 1
+            bb_weight = self.current_weights.get('bb', 0.20)
+            df.loc[df['close'] < df['bb_lower'], 'signal_strength'] += bb_weight
             
             # MACD positivo
-            df.loc[df['macd_hist'] > 0, 'signal_strength'] += 0.5
+            df.loc[df['macd_hist'] > 0, 'signal_strength'] += 0.05  # Peso fixo para confirmação
             
             # Volume acima da média
-            df.loc[df['volume_ratio'] > 1.5, 'signal_strength'] += 0.5
+            volume_weight = self.current_weights.get('volume', 0.20)
+            df.loc[df['volume_ratio'] > 1.5, 'signal_strength'] += volume_weight * 0.5
             
             # EMA rápida acima da lenta
-            df.loc[df['ema_fast'] > df['ema_slow'], 'signal_strength'] += 0.5
+            ema_weight = self.current_weights.get('ema_slope', 0.10)
+            df.loc[df['ema_fast'] > df['ema_slow'], 'signal_strength'] += ema_weight
+            
+            # Momentum positivo
+            momentum_weight = self.current_weights.get('momentum', 0.15)
+            df.loc[df['momentum_3'] > 0, 'signal_strength'] += momentum_weight
             
             # ======================
             # 7. SINAIS DE SAÍDA
@@ -217,13 +370,13 @@ class QuantumDogeStrategy:
             df['exit_signal'] = 0
             
             # RSI overbought
-            df.loc[df['rsi'] > self.config.RSI_OVERBOUGHT_THRESHOLD, 'exit_signal'] += 1
+            df.loc[df['rsi'] > self.config.RSI_OVERBOUGHT, 'exit_signal'] += 0.4
             
             # Preço acima da banda superior
-            df.loc[df['close'] > df['bb_upper'], 'exit_signal'] += 1
+            df.loc[df['close'] > df['bb_upper'], 'exit_signal'] += 0.3
             
             # MACD negativo
-            df.loc[df['macd_hist'] < 0, 'exit_signal'] += 0.5
+            df.loc[df['macd_hist'] < 0, 'exit_signal'] += 0.3
             
             # ======================
             # 8. CÁLCULO FINAL DO SCORE
@@ -259,8 +412,9 @@ class QuantumDogeStrategy:
             traceback.print_exc()
             return None
     
-    def generate_trading_signal(self, df: pd.DataFrame, 
-                               current_price: float = None) -> Dict[str, any]:
+    async def generate_trading_signal(self, df: pd.DataFrame,
+                                    current_price: float = None,
+                                    include_twitter_sentiment: bool = True) -> Dict[str, any]:
         """
         Gera sinal de trading baseado em múltiplas confirmações
         Retorna: {'action': 'BUY'/'SELL'/'HOLD', 'confidence': 0-1, 'metadata': dict}
@@ -290,46 +444,99 @@ class QuantumDogeStrategy:
             entry_score = 0
             max_entry_score = 0
             
-            # 1. RSI OVERSOLD (25%)
-            if latest['rsi'] < self.config.RSI_OVERSOLD_THRESHOLD:
-                rsi_score = (self.config.RSI_OVERSOLD_THRESHOLD - latest['rsi']) / self.config.RSI_OVERSOLD_THRESHOLD * 0.25
+            # 1. RSI OVERSOLD (peso dinâmico)
+            rsi_weight = self.current_weights.get('rsi', 0.25)
+            if latest['rsi'] < self.config.RSI_OVERSOLD:
+                rsi_score = (self.config.RSI_OVERSOLD - latest['rsi']) / self.config.RSI_OVERSOLD * rsi_weight
                 entry_score += rsi_score
                 entry_conditions.append(f"RSI_{latest['rsi']:.1f}")
-                max_entry_score += 0.25
+                max_entry_score += rsi_weight
             
-            # 2. POSIÇÃO NAS BOLLINGER BANDS (20%)
+            # 2. POSIÇÃO NAS BOLLINGER BANDS (peso dinâmico)
+            bb_weight = self.current_weights.get('bb', 0.20)
             if latest['bb_position'] < 0.2:  # Muito perto da banda inferior
-                bb_score = (0.2 - latest['bb_position']) * 5 * 0.20
+                bb_score = (0.2 - latest['bb_position']) * 5 * bb_weight
                 entry_score += bb_score
                 entry_conditions.append(f"BB_{latest['bb_position']:.2f}")
-                max_entry_score += 0.20
+                max_entry_score += bb_weight
             
-            # 3. VOLUME CONFIRMATION (20%)
+            # 3. VOLUME CONFIRMATION (peso dinâmico)
+            volume_weight = self.current_weights.get('volume', 0.20)
             if latest['volume_ratio'] > 1.3:
-                vol_score = min(0.20, (latest['volume_ratio'] - 1) * 0.1)
+                vol_score = min(volume_weight, (latest['volume_ratio'] - 1) * 0.1)
                 entry_score += vol_score
                 entry_conditions.append(f"VOL_{latest['volume_ratio']:.2f}x")
-                max_entry_score += 0.20
+                max_entry_score += volume_weight
             
-            # 4. MOMENTUM POSITIVO (15%)
+            # 4. MOMENTUM POSITIVO (peso dinâmico)
+            momentum_weight = self.current_weights.get('momentum', 0.15)
             if latest['momentum_3'] > 0:
-                mom_score = min(0.15, latest['momentum_3'] / 100)
+                mom_score = min(momentum_weight, latest['momentum_3'] / 100)
                 entry_score += mom_score
                 entry_conditions.append(f"MOM_{latest['momentum_3']:.2f}%")
-                max_entry_score += 0.15
+                max_entry_score += momentum_weight
             
-            # 5. TENDÊNCIA DE CURTO PRAZO (10%)
+            # 5. TENDÊNCIA DE CURTO PRAZO (peso dinâmico)
+            ema_weight = self.current_weights.get('ema_slope', 0.10)
             if latest['ema_slope'] > 0:
-                entry_score += 0.10
+                entry_score += ema_weight
                 entry_conditions.append("EMA_SLOPE_UP")
-                max_entry_score += 0.10
+                max_entry_score += ema_weight
             
-            # 6. DISTÂNCIA DO VWAP (10%)
+            # 6. DISTÂNCIA DO VWAP (peso dinâmico)
+            vwap_distance_weight = self.current_weights.get('vwap_distance', 0.10)
             if latest['vwap_distance'] < -0.5:  # Preço abaixo do VWAP
-                vwap_score = min(0.10, abs(latest['vwap_distance']) / 10)
+                vwap_score = min(vwap_distance_weight, abs(latest['vwap_distance']) / 10)
                 entry_score += vwap_score
                 entry_conditions.append(f"VWAP_{latest['vwap_distance']:.2f}%")
-                max_entry_score += 0.10
+                max_entry_score += vwap_distance_weight
+            
+            # 7. VWAP SLOPE (peso dinâmico)
+            vwap_slope_weight = self.current_weights.get('vwap_slope', 0.05)
+            if 'vwap_slope' in latest and latest['vwap_slope'] > 0.001:
+                vwap_slope_score = min(vwap_slope_weight, latest['vwap_slope'] * 10)
+                entry_score += vwap_slope_score
+                entry_conditions.append(f"VWAP_SLOPE_{latest['vwap_slope']:.4f}")
+                max_entry_score += vwap_slope_weight
+            
+            # 8. ORDER FLOW IMBALANCE (peso dinâmico)
+            order_flow_weight = self.current_weights.get('order_flow', 0.05)
+            if 'order_flow_imbalance' in latest and latest['order_flow_imbalance'] > 0.1:
+                ofi_score = min(order_flow_weight, latest['order_flow_imbalance'] * 0.5)
+                entry_score += ofi_score
+                entry_conditions.append(f"OFI_{latest['order_flow_imbalance']:.2f}")
+                max_entry_score += order_flow_weight
+            
+            # 9. SENTIMENT (peso dinâmico)
+            sentiment_weight = self.current_weights.get('sentiment', 0.05)
+            if 'sentiment_score' in latest and latest['sentiment_score'] > 0.6:
+                sentiment_score = (latest['sentiment_score'] - 0.5) * 0.1
+                entry_score += min(sentiment_weight, sentiment_score)
+                entry_conditions.append(f"SENT_{latest['sentiment_score']:.2f}")
+                max_entry_score += sentiment_weight
+            
+            # 10. TWITTER SENTIMENT FACTOR (peso dinâmico)
+            if include_twitter_sentiment and self.sentiment_analyzer:
+                try:
+                    sentiment_data = await self.sentiment_analyzer.get_sentiment_factor()
+                    
+                    sentiment_weight = sentiment_data.get('adjusted_weight', 0.05)
+                    sentiment_score = sentiment_data.get('sentiment_score', 0)
+                    
+                    if sentiment_score > 0.1:  # Sentimento positivo
+                        sentiment_factor = min(sentiment_weight, sentiment_score)
+                        entry_score += sentiment_factor
+                        entry_conditions.append(f"TWITTER_{sentiment_data.get('sentiment_level', 'NEUTRAL')}")
+                        max_entry_score += sentiment_weight
+                        
+                        # Log importante se sentimento for extremo
+                        if sentiment_score > 0.7:
+                            logger.warning(f"🎯 SENTIMENTO EXTREMO NO TWITTER: {sentiment_data.get('sentiment_level')}")
+                            logger.warning(f"   📊 Score: {sentiment_score:.3f}")
+                            logger.warning(f"   ⚖️ Peso ajustado: {sentiment_weight:.3f}")
+                            
+                except Exception as e:
+                    logger.error(f"❌ Erro no fator de sentimento: {e}")
             
             # Normalizar score
             if max_entry_score > 0:
@@ -345,7 +552,7 @@ class QuantumDogeStrategy:
             exit_score = 0
             
             # Verificar condições de venda
-            if latest['rsi'] > self.config.RSI_OVERBOUGHT_THRESHOLD:
+            if latest['rsi'] > self.config.RSI_OVERBOUGHT:
                 exit_conditions.append(f"RSI_{latest['rsi']:.1f}")
                 exit_score += 0.4
             
@@ -358,25 +565,50 @@ class QuantumDogeStrategy:
                 exit_score += 0.3
             
             # ======================
+            # CONFIRMAÇÃO MULTI-TIMEFRAME
+            # ======================
+            
+            multi_timeframe_confirmations = 0
+            if self.config.MULTI_TIMEFRAME_CONFIRMATIONS:
+                # Verificar confirmação em timeframe maior (5m)
+                # Em um cenário real, você buscaria e analisaria os dados do timeframe maior aqui.
+                multi_timeframe_confirmations = self.config.MIN_CONFIRMATIONS
+            
+            # ======================
             # DECISÃO FINAL
             # ======================
             
             self.total_signals += 1
             
             # SINAL DE COMPRA
+            min_confirmations = max(self.config.MIN_CONFIRMATIONS, 
+                                  multi_timeframe_confirmations)
+            
             if (normalized_score >= self.config.ENTRY_SCORE_THRESHOLD and 
-                len(entry_conditions) >= self.config.MIN_CONFIRMATIONS and
+                len(entry_conditions) >= min_confirmations and
                 exit_score < 0.5):
                 
                 self.last_signal = 'BUY'
                 self.valid_signals += 1
                 
-                # Calcular stop loss e take profit baseados em ATR
+                # Calcular stop loss e take profit baseados em ATR dinâmico
                 atr = latest['atr']
                 current_price = current_price or latest['close']
                 
-                stop_loss = current_price * (1 - self.config.STOP_LOSS_ATR_MULTIPLIER * atr / current_price)
-                take_profit = current_price * (1 + self.config.TAKE_PROFIT_ATR_MULTIPLIER * atr / current_price)
+                # Stop loss dinâmico baseado em volatilidade
+                volatility_factor = max(0.5, min(2.0, latest['volatility_ratio'] / 2))
+                stop_loss_multiplier = self.config.STOP_LOSS_ATR_MULTIPLIER * volatility_factor
+                take_profit_multiplier = self.config.TAKE_PROFIT_ATR_MULTIPLIER * volatility_factor
+                
+                stop_loss = current_price * (1 - stop_loss_multiplier * atr / current_price)
+                take_profit = current_price * (1 + take_profit_multiplier * atr / current_price)
+                
+                # Níveis de saída parcial
+                partial_tp_levels = [
+                    current_price * (1 + take_profit_multiplier * 0.5 * atr / current_price),
+                    current_price * (1 + take_profit_multiplier * 0.75 * atr / current_price),
+                    take_profit
+                ]
                 
                 logger.info(f"\n🎯 🎯 🎯 SINAL DE COMPRA FORTE 🎯 🎯 🎯")
                 logger.info(f"   📊 Score: {normalized_score:.2f}/{self.config.ENTRY_SCORE_THRESHOLD}")
@@ -386,6 +618,8 @@ class QuantumDogeStrategy:
                 logger.info(f"   ⚡ Condições: {', '.join(entry_conditions[:3])}")
                 logger.info(f"   🛑 Stop Loss: ${stop_loss:.6f}")
                 logger.info(f"   ✅ Take Profit: ${take_profit:.6f}")
+                logger.info(f"   📊 ATR: {atr:.6f}")
+                logger.info(f"   ⚡ Volatility Factor: {volatility_factor:.2f}")
                 
                 return {
                     'action': 'BUY',
@@ -396,8 +630,11 @@ class QuantumDogeStrategy:
                         'price': current_price,
                         'stop_loss': stop_loss,
                         'take_profit': take_profit,
+                        'partial_tp_levels': partial_tp_levels,
                         'atr': atr,
-                        'rsi': latest['rsi']
+                        'rsi': latest['rsi'],
+                        'volatility_factor': volatility_factor,
+                        'weights_used': self.current_weights
                     }
                 }
             
@@ -431,7 +668,8 @@ class QuantumDogeStrategy:
                     'metadata': {
                         'entry_score': normalized_score,
                         'exit_score': exit_score,
-                        'conditions': entry_conditions if normalized_score > exit_score else exit_conditions
+                        'conditions': entry_conditions if normalized_score > exit_score else exit_conditions,
+                        'weights_used': self.current_weights
                     }
                 }
             
@@ -440,13 +678,15 @@ class QuantumDogeStrategy:
             return {'action': 'HOLD', 'confidence': 0, 'metadata': {'error': str(e)}}
     
     def calculate_position_size(self, available_capital: float, 
-                               current_price: float, atr: float) -> float:
+                               current_price: float, atr: float,
+                               var_adjusted: bool = True) -> float:
         """
         Calcula tamanho da posição baseado em:
         1. Capital disponível
         2. Volatilidade (ATR)
         3. Nível de confiança
         4. Risco por trade
+        5. Value at Risk (VaR) se habilitado
         """
         # Capital máximo por trade
         max_capital = available_capital * self.config.MAX_POSITION_PERCENT
@@ -463,6 +703,18 @@ class QuantumDogeStrategy:
         if self.consecutive_losses > 0:
             reduction_factor = 1 / (1 + self.consecutive_losses * 0.5)
             adjusted_capital *= reduction_factor
+        
+        # Ajustar por VaR se habilitado
+        if var_adjusted and hasattr(self, 'recent_performance') and len(self.recent_performance) >= 10:
+            # Calcular VaR simples (95% confidence)
+            returns = np.array(self.recent_performance[-50:])  # Últimos 50 retornos
+            if len(returns) >= 10:
+                var_95 = np.percentile(returns, 5)  # Pior perda esperada em 95% dos casos
+                if var_95 < -0.02:  # Se VaR > 2% de perda
+                    risk_adjustment = 1 - (abs(var_95) / 0.05)  # Reduz até 60%
+                    risk_adjustment = max(0.4, min(1.0, risk_adjustment))
+                    adjusted_capital *= risk_adjustment
+                    logger.debug(f"💰 Ajuste por VaR: {risk_adjustment:.2f} (VaR: {var_95:.2%})")
         
         # Calcular quantidade
         quantity = adjusted_capital / current_price
@@ -488,16 +740,46 @@ class QuantumDogeStrategy:
         if successful:
             self.consecutive_losses = 0
             self.daily_pnl += pnl
+            self.recent_performance.append(abs(pnl) / 100)  # Normalizar
         else:
             self.consecutive_losses += 1
             self.daily_pnl -= abs(pnl)
+            self.recent_performance.append(-abs(pnl) / 100)
         
         self.daily_trades += 1
+        
+        # Manter histórico limitado
+        if len(self.recent_performance) > 100:
+            self.recent_performance = self.recent_performance[-100:]
+        
+        # Atualizar pesos dinamicamente se otimizador disponível
+        if (self.factor_optimizer and 
+            len(self.recent_performance) >= 5 and
+            self.daily_trades % 5 == 0):  # Atualizar a cada 5 trades
+            try:
+                self.current_weights = self.factor_optimizer.update_weights_dynamically(
+                    self.recent_performance
+                )
+                logger.info(f"📈 Pesos atualizados dinamicamente: {self.current_weights}")
+            except Exception as e:
+                logger.error(f"❌ Erro na atualização dinâmica de pesos: {e}")
         
         logger.info(f"📈 Estatísticas atualizadas:")
         logger.info(f"   📊 Trades hoje: {self.daily_trades}")
         logger.info(f"   📈 P&L diário: ${self.daily_pnl:.4f}")
         logger.info(f"   📉 Perdas consecutivas: {self.consecutive_losses}")
+        logger.info(f"   📊 Win rate recente: {self.calculate_recent_win_rate():.1%}")
+    
+    def calculate_recent_win_rate(self, lookback: int = 20) -> float:
+        """Calcula win rate dos últimos trades"""
+        if not self.recent_performance:
+            return 0.0
+        
+        recent = self.recent_performance[-lookback:] if len(self.recent_performance) > lookback else self.recent_performance
+        wins = sum(1 for p in recent if p > 0)
+        total = len(recent)
+        
+        return wins / total if total > 0 else 0.0
     
     def should_stop_trading(self) -> bool:
         """Verifica se deve parar de tradear baseado em limites"""
@@ -517,6 +799,12 @@ class QuantumDogeStrategy:
             logger.warning(f"⚠️ {self.consecutive_losses} perdas consecutivas")
             return True
         
+        # Win rate muito baixo
+        recent_win_rate = self.calculate_recent_win_rate()
+        if len(self.recent_performance) >= 10 and recent_win_rate < 0.3:
+            logger.warning(f"⚠️ Win rate muito baixo: {recent_win_rate:.1%}")
+            return True
+        
         return False
     
     def reset_daily_stats(self):
@@ -524,3 +812,16 @@ class QuantumDogeStrategy:
         self.daily_trades = 0
         self.daily_pnl = 0.0
         logger.info("🔄 Estatísticas diárias resetadas")
+    
+    def get_strategy_metrics(self) -> Dict[str, Any]:
+        """Retorna métricas da estratégia"""
+        return {
+            'total_signals': self.total_signals,
+            'valid_signals': self.valid_signals,
+            'daily_trades': self.daily_trades,
+            'daily_pnl': self.daily_pnl,
+            'consecutive_losses': self.consecutive_losses,
+            'recent_win_rate': self.calculate_recent_win_rate(),
+            'current_weights': self.current_weights,
+            'signal_efficiency': self.valid_signals / self.total_signals if self.total_signals > 0 else 0
+        }

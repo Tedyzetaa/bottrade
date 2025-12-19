@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Dict, Any, Optional, List
 from datetime import datetime
 import json
+import time
 
 from core.config import TradingConfig
 from core.binance_client import BinanceClient
@@ -38,6 +39,13 @@ class TradingEngine:
         self.position_side = None  # 'BUY' ou 'SELL'
         self.stop_loss = Decimal('0')
         self.take_profit = Decimal('0')
+        self.trailing_stop = Decimal('0')
+        self.highest_price = Decimal('0')
+        self.lowest_price = Decimal('0')
+        
+        # Saída parcial
+        self.partial_exit_levels = []
+        self.partial_exit_completed = []
         
         # Estatísticas
         self.total_trades = 0
@@ -69,8 +77,17 @@ class TradingEngine:
         self.trade_history = []
         self.performance_metrics = {}
         
+        # Estratégia quantitativa
+        try:
+            from core.strategy_quant import QuantumDogeStrategy
+            self.strategy = QuantumDogeStrategy(self.client)
+        except ImportError:
+            logger.warning("QuantumDogeStrategy não disponível")
+            self.strategy = None
+        
         logger.info(f"✅ Trading Engine inicializado para {self.symbol}")
         logger.info(f"💰 Capital inicial: ${self.initial_capital}")
+        logger.info(f"📊 Modo: {'TESTNET' if self.testnet_mode else 'PRODUÇÃO'}")
     
     async def initialize(self):
         """Inicializa componentes e conecta à exchange"""
@@ -137,24 +154,45 @@ class TradingEngine:
     async def analyze_market(self, klines: List[Dict]) -> Dict[str, Any]:
         """Analisa condições de mercado e gera sinal"""
         try:
-            # Converter klines para DataFrame
-            import pandas as pd
-            
-            df = pd.DataFrame(klines)
-            if len(df) < 20:
-                return {'signal': 'HOLD', 'score': Decimal('0')}
-            
-            # Calcular indicadores
-            indicators = self.technical_analyzer.calculate_all_indicators(df)
-            
-            # Analisar mercado
-            analysis = self.market_analyzer.analyze_conditions(
-                df, 
-                indicators, 
-                self.symbol
-            )
-            
-            return analysis
+            # Usar estratégia quantitativa se disponível
+            if self.strategy:
+                # Calcular indicadores
+                df = self.strategy.calculate_indicators(klines)
+                
+                if df is None:
+                    return {'signal': 'HOLD', 'score': Decimal('0')}
+                
+                # Obter preço atual
+                ticker = await self.client.get_ticker(self.symbol)
+                current_price = Decimal(str(ticker.get('lastPrice', 0)))
+                
+                # Gerar sinal
+                signal = await self.strategy.generate_trading_signal(df, float(current_price))
+                
+                return {
+                    'signal': signal['action'],
+                    'score': float(signal.get('confidence', 0)),
+                    'metadata': signal.get('metadata', {})
+                }
+            else:
+                # Análise básica
+                import pandas as pd
+                
+                df = pd.DataFrame(klines)
+                if len(df) < 20:
+                    return {'signal': 'HOLD', 'score': Decimal('0')}
+                
+                # Calcular indicadores básicos
+                indicators = self.technical_analyzer.calculate_all_indicators(df)
+                
+                # Analisar mercado
+                analysis = self.market_analyzer.analyze_conditions(
+                    df, 
+                    indicators, 
+                    self.symbol
+                )
+                
+                return analysis
             
         except Exception as e:
             logger.error(f"❌ Erro na análise de mercado: {e}")
@@ -164,14 +202,46 @@ class TradingEngine:
         """Executa trade baseado em sinal"""
         try:
             side = signal_data['signal']  # 'BUY' ou 'SELL'
-            price = Decimal(str(signal_data['price']))
+            metadata = signal_data.get('metadata', {})
+            price = Decimal(str(metadata.get('price', 0)))
             
-            # Calcular tamanho da posição
+            if price <= Decimal('0'):
+                # Obter preço atual
+                ticker = await self.client.get_ticker(self.symbol)
+                price = Decimal(str(ticker.get('lastPrice', 0)))
+            
+            # Calcular ATR para stop loss dinâmico
+            atr = Decimal(str(metadata.get('atr', 0)))
+            if atr <= Decimal('0'):
+                # Calcular ATR básico
+                klines = await self.data_fetcher.fetch_ohlcv(self.symbol, '1m', 20)
+                if klines:
+                    import pandas as pd
+                    df = pd.DataFrame(klines)
+                    high_low = df['high'] - df['low']
+                    high_close = np.abs(df['high'] - df['close'].shift())
+                    low_close = np.abs(df['low'] - df['close'].shift())
+                    ranges = pd.concat([high_low, high_close, low_close], axis=1)
+                    true_range = np.max(ranges, axis=1)
+                    atr = Decimal(str(true_range.mean()))
+            
+            # Calcular stop loss dinâmico
+            stop_loss = Decimal(str(metadata.get('stop_loss', 0)))
+            if stop_loss <= Decimal('0'):
+                stop_loss = self.risk_manager.calculate_dynamic_stop_loss(
+                    entry_price=price,
+                    atr=atr,
+                    side=side,
+                    volatility_adjusted=True
+                )
+            
+            # Calcular tamanho da posição com ajuste por VaR
             position_info = self.risk_manager.calculate_position_size(
                 capital=self.current_capital,
                 entry_price=price,
-                stop_loss=Decimal(str(signal_data.get('stop_loss', price * Decimal('0.99')))),
-                risk_per_trade=self.config.RISK_PER_TRADE_PERCENT / Decimal('100')
+                stop_loss=stop_loss,
+                risk_per_trade=self.config.RISK_PER_TRADE_PERCENT / Decimal('100'),
+                var_adjusted=True
             )
             
             if not position_info['valid']:
@@ -204,10 +274,30 @@ class TradingEngine:
                 self.position_side = side
                 self.entry_price = price
                 self.position_size = quantity
+                self.highest_price = price
+                self.lowest_price = price
                 
                 # Configurar stop loss e take profit
-                self.stop_loss = Decimal(str(signal_data.get('stop_loss', price * Decimal('0.985'))))
-                self.take_profit = Decimal(str(signal_data.get('take_profit', price * Decimal('1.015'))))
+                self.stop_loss = stop_loss
+                self.take_profit = Decimal(str(metadata.get('take_profit', 
+                    price * Decimal('1.015'))))
+                
+                # Configurar trailing stop
+                self.trailing_stop = self.risk_manager.calculate_trailing_stop(
+                    entry_price=price,
+                    current_price=price,
+                    highest_price=price,
+                    atr=atr,
+                    side=side
+                )
+                
+                # Configurar níveis de saída parcial
+                self.partial_exit_levels = self.risk_manager.calculate_partial_exit_levels(
+                    entry_price=price,
+                    atr=atr,
+                    num_levels=3
+                )
+                self.partial_exit_completed = []
                 
                 # Configurar ordens de proteção
                 await self.set_protection_orders()
@@ -222,14 +312,21 @@ class TradingEngine:
                     'timestamp': datetime.now().isoformat(),
                     'side': side,
                     'quantity': float(quantity),
-                    'price': float(price),
+                    'entry_price': float(price),
                     'stop_loss': float(self.stop_loss),
                     'take_profit': float(self.take_profit),
-                    'capital_before': float(self.current_capital)
+                    'trailing_stop': float(self.trailing_stop),
+                    'partial_exit_levels': [float(level) for level in self.partial_exit_levels],
+                    'capital_before': float(self.current_capital),
+                    'atr': float(atr),
+                    'metadata': metadata
                 }
                 self.trade_history.append(trade_record)
                 
                 logger.info(f"✅ Trade executado: {side} {quantity} {self.symbol} @ ${price}")
+                logger.info(f"🛑 Stop Loss: ${self.stop_loss:.6f}")
+                logger.info(f"✅ Take Profit: ${self.take_profit:.6f}")
+                logger.info(f"📈 Trailing Stop: ${self.trailing_stop:.6f}")
                 
                 # Enviar atualização para interface
                 await self.update_queue.put({
@@ -260,15 +357,7 @@ class TradingEngine:
                 order_type='STOP_LOSS_LIMIT'
             )
             
-            # Ordem de take profit
-            await self.client.create_order(
-                symbol=self.symbol,
-                side=stop_side,
-                quantity=self.position_size,
-                price=self.take_profit
-            )
-            
-            logger.info(f"🛡️ Ordens de proteção configuradas: SL=${self.stop_loss}, TP=${self.take_profit}")
+            logger.info(f"🛡️ Ordem de stop loss configurada: ${self.stop_loss}")
             
         except Exception as e:
             logger.error(f"❌ Erro ao configurar ordens de proteção: {e}")
@@ -283,54 +372,200 @@ class TradingEngine:
             ticker = await self.client.get_ticker(self.symbol)
             current_price = Decimal(str(ticker.get('lastPrice', 0)))
             
+            # Atualizar preço mais alto/mais baixo
+            self.highest_price = max(self.highest_price, current_price)
+            self.lowest_price = min(self.lowest_price, current_price)
+            
             # Calcular P&L atual
             if self.position_side == 'BUY':
+                pnl = (current_price - self.entry_price) * self.position_size
                 pnl_percent = ((current_price - self.entry_price) / self.entry_price) * Decimal('100')
             else:
+                pnl = (self.entry_price - current_price) * self.position_size
                 pnl_percent = ((self.entry_price - current_price) / self.entry_price) * Decimal('100')
             
-            # Verificar se precisa ajustar stop loss (trailing)
-            if abs(pnl_percent) > Decimal('1'):  # Se já tem 1% de lucro
-                self.adjust_trailing_stop(current_price)
+            # Verificar take profit
+            if ((self.position_side == 'BUY' and current_price >= self.take_profit) or
+                (self.position_side == 'SELL' and current_price <= self.take_profit)):
+                
+                logger.info(f"🎯 Take profit atingido! Fechando posição...")
+                await self.close_position("TAKE_PROFIT", current_price)
+                return
+            
+            # Verificar stop loss
+            if ((self.position_side == 'BUY' and current_price <= self.stop_loss) or
+                (self.position_side == 'SELL' and current_price >= self.stop_loss)):
+                
+                logger.info(f"🛑 Stop loss atingido! Fechando posição...")
+                await self.close_position("STOP_LOSS", current_price)
+                return
+            
+            # Verificar trailing stop
+            if self.trailing_stop > Decimal('0'):
+                if ((self.position_side == 'BUY' and current_price <= self.trailing_stop) or
+                    (self.position_side == 'SELL' and current_price >= self.trailing_stop)):
+                    
+                    logger.info(f"📉 Trailing stop atingido! Fechando posição...")
+                    await self.close_position("TRAILING_STOP", current_price)
+                    return
+            
+            # Verificar saída parcial
+            await self.check_partial_exit(current_price)
+            
+            # Atualizar trailing stop
+            self.update_trailing_stop(current_price)
             
             # Enviar atualização de P&L
             await self.update_queue.put({
                 'type': 'position_update',
                 'data': {
                     'current_price': float(current_price),
+                    'pnl': float(pnl),
                     'pnl_percent': float(pnl_percent),
-                    'position_size': float(self.position_size)
+                    'position_size': float(self.position_size),
+                    'highest_price': float(self.highest_price),
+                    'trailing_stop': float(self.trailing_stop)
                 }
             })
             
         except Exception as e:
             logger.error(f"❌ Erro no monitoramento: {e}")
     
-    def adjust_trailing_stop(self, current_price: Decimal):
-        """Ajusta stop loss trailing"""
-        if self.position_side == 'BUY':
-            # Para compra: stop loss sobe com o preço
-            new_stop = current_price * (Decimal('1') - (self.config.STOP_LOSS_ATR_MULTIPLIER / Decimal('100')))
-            if new_stop > self.stop_loss:
-                self.stop_loss = new_stop
-                logger.info(f"📈 Stop loss ajustado para: ${self.stop_loss}")
-        else:
-            # Para venda: stop loss desce com o preço
-            new_stop = current_price * (Decimal('1') + (self.config.STOP_LOSS_ATR_MULTIPLIER / Decimal('100')))
-            if new_stop < self.stop_loss:
-                self.stop_loss = new_stop
-                logger.info(f"📉 Stop loss ajustado para: ${self.stop_loss}")
+    async def check_partial_exit(self, current_price: Decimal):
+        """Verifica se deve executar saída parcial"""
+        if not self.partial_exit_levels or not self.position_opened:
+            return
+        
+        for i, level in enumerate(self.partial_exit_levels):
+            if i in self.partial_exit_completed:
+                continue
+            
+            # Verificar se preço atingiu o nível
+            if ((self.position_side == 'BUY' and current_price >= level) or
+                (self.position_side == 'SELL' and current_price <= level)):
+                
+                # Calcular quantidade para saída parcial (33% em cada nível)
+                partial_qty = self.position_size / Decimal('3')
+                
+                if partial_qty > Decimal('0'):
+                    success = await self.close_partial_position(partial_qty, f"PARTIAL_TP_{i+1}")
+                    
+                    if success:
+                        self.partial_exit_completed.append(i)
+                        logger.info(f"✅ Saída parcial {i+1} executada @ ${current_price}")
     
-    async def close_position(self, reason: str = "MANUAL"):
+    async def close_partial_position(self, quantity: Decimal, reason: str):
+        """Fecha parte da posição"""
+        try:
+            close_side = 'SELL' if self.position_side == 'BUY' else 'BUY'
+            
+            order_result = await self.client.create_order(
+                symbol=self.symbol,
+                side=close_side,
+                quantity=quantity,
+                price=None  # Ordem de mercado
+            )
+            
+            if order_result and order_result.get('status') == 'FILLED':
+                # Atualizar tamanho da posição
+                self.position_size -= quantity
+                
+                # Calcular P&L parcial
+                exit_price = Decimal(str(order_result.get('price', self.entry_price)))
+                if self.position_side == 'BUY':
+                    pnl = (exit_price - self.entry_price) * quantity
+                else:
+                    pnl = (self.entry_price - exit_price) * quantity
+                
+                # Atualizar capital
+                self.current_capital += pnl
+                self.total_pnl += pnl
+                self.daily_pnl += pnl
+                
+                # Atualizar estatísticas
+                if pnl > Decimal('0'):
+                    self.winning_trades += 1
+                else:
+                    self.losing_trades += 1
+                
+                logger.info(f"✅ Saída parcial: {quantity} {self.symbol} - Razão: {reason}")
+                logger.info(f"💰 P&L parcial: ${pnl:.6f}")
+                
+                # Se toda a posição foi fechada
+                if self.position_size <= Decimal('0'):
+                    self.position_opened = False
+                    self.position_side = None
+                    self.partial_exit_levels = []
+                    self.partial_exit_completed = []
+                
+                # Atualizar risco
+                self.risk_manager.update_trade_result({
+                    'profit': pnl,
+                    'balance_after': self.current_capital
+                })
+                
+                # Enviar atualização
+                await self.update_queue.put({
+                    'type': 'partial_exit',
+                    'data': {
+                        'quantity': float(quantity),
+                        'reason': reason,
+                        'pnl': float(pnl),
+                        'remaining_position': float(self.position_size)
+                    }
+                })
+                
+                return True
+            else:
+                return False
+                
+        except Exception as e:
+            logger.error(f"❌ Erro na saída parcial: {e}")
+            return False
+    
+    def update_trailing_stop(self, current_price: Decimal):
+        """Atualiza trailing stop dinamicamente"""
+        if not self.position_opened:
+            return
+        
+        try:
+            # Obter ATR atual
+            # Em produção, obter ATR em tempo real
+            atr = (self.highest_price - self.lowest_price) * Decimal('0.1')  # Estimativa
+            
+            # Calcular novo trailing stop
+            new_trailing_stop = self.risk_manager.calculate_trailing_stop(
+                entry_price=self.entry_price,
+                current_price=current_price,
+                highest_price=self.highest_price,
+                atr=atr,
+                side=self.position_side
+            )
+            
+            # Apenas atualizar se for mais favorável
+            if self.position_side == 'BUY':
+                if new_trailing_stop > self.trailing_stop:
+                    self.trailing_stop = new_trailing_stop
+                    logger.debug(f"📈 Trailing stop ajustado: ${self.trailing_stop:.6f}")
+            else:
+                if new_trailing_stop < self.trailing_stop:
+                    self.trailing_stop = new_trailing_stop
+                    logger.debug(f"📉 Trailing stop ajustado: ${self.trailing_stop:.6f}")
+                    
+        except Exception as e:
+            logger.error(f"❌ Erro ao atualizar trailing stop: {e}")
+    
+    async def close_position(self, reason: str = "MANUAL", exit_price: Decimal = None):
         """Fecha posição atual"""
         if not self.position_opened:
             logger.warning("⚠️ Nenhuma posição aberta para fechar")
             return False
         
         try:
-            # Obter preço atual
-            ticker = await self.client.get_ticker(self.symbol)
-            current_price = Decimal(str(ticker.get('lastPrice', 0)))
+            # Obter preço atual se não especificado
+            if exit_price is None:
+                ticker = await self.client.get_ticker(self.symbol)
+                exit_price = Decimal(str(ticker.get('lastPrice', 0)))
             
             # Determinar lado oposto
             close_side = 'SELL' if self.position_side == 'BUY' else 'BUY'
@@ -340,15 +575,15 @@ class TradingEngine:
                 symbol=self.symbol,
                 side=close_side,
                 quantity=self.position_size,
-                price=current_price
+                price=exit_price
             )
             
             if order_result and order_result.get('status') == 'FILLED':
                 # Calcular resultado
                 if self.position_side == 'BUY':
-                    pnl = (current_price - self.entry_price) * self.position_size
+                    pnl = (exit_price - self.entry_price) * self.position_size
                 else:
-                    pnl = (self.entry_price - current_price) * self.position_size
+                    pnl = (self.entry_price - exit_price) * self.position_size
                 
                 # Atualizar estatísticas
                 self.current_capital += pnl
@@ -367,14 +602,36 @@ class TradingEngine:
                 self.position_side = None
                 self.entry_price = Decimal('0')
                 self.position_size = Decimal('0')
+                self.stop_loss = Decimal('0')
+                self.take_profit = Decimal('0')
+                self.trailing_stop = Decimal('0')
+                self.highest_price = Decimal('0')
+                self.lowest_price = Decimal('0')
+                self.partial_exit_levels = []
+                self.partial_exit_completed = []
+                
+                # Atualizar estratégia
+                if self.strategy:
+                    self.strategy.update_trade_result(
+                        successful=pnl > Decimal('0'),
+                        pnl=float(pnl)
+                    )
+                
+                # Atualizar gerenciador de risco
+                self.risk_manager.update_trade_result({
+                    'profit': pnl,
+                    'balance_after': self.current_capital,
+                    'return_percent': float(pnl / self.entry_price * Decimal('100') if self.entry_price > Decimal('0') else Decimal('0'))
+                })
                 
                 # Registrar fechamento
                 close_record = {
                     'timestamp': datetime.now().isoformat(),
                     'reason': reason,
-                    'exit_price': float(current_price),
+                    'exit_price': float(exit_price),
                     'pnl': float(pnl),
-                    'capital_after': float(self.current_capital)
+                    'capital_after': float(self.current_capital),
+                    'consecutive_losses': self.consecutive_losses
                 }
                 
                 logger.info(f"✅ Posição fechada: {reason}")
@@ -432,6 +689,14 @@ class TradingEngine:
         if self.total_trades > 0:
             win_rate = (self.winning_trades / self.total_trades) * 100
         
+        # Calcular métricas de risco
+        risk_metrics = self.risk_manager.get_risk_metrics()
+        
+        # Calcular métricas da estratégia
+        strategy_metrics = {}
+        if self.strategy:
+            strategy_metrics = self.strategy.get_strategy_metrics()
+        
         return {
             'usdt_balance': float(self.current_capital),
             'doge_balance': 0.0,  # Será atualizado pelo cliente
@@ -444,7 +709,12 @@ class TradingEngine:
             'total_trades': self.total_trades,
             'total_fees': float(self.total_fees),
             'total_net_pnl': float(self.total_pnl),
-            'production_mode': not self.testnet_mode
+            'production_mode': not self.testnet_mode,
+            'risk_metrics': risk_metrics,
+            'strategy_metrics': strategy_metrics,
+            'consecutive_losses': self.consecutive_losses,
+            'daily_trades': self.daily_trades,
+            'daily_pnl': float(self.daily_pnl)
         }
     
     def set_auto_trading(self, enabled: bool):

@@ -103,6 +103,80 @@ class TradingConfig:
         self.MAX_DAILY_TRADES = int(os.getenv("MAX_DAILY_TRADES", "10"))
         self.RISK_PER_TRADE_PERCENT = Decimal(os.getenv("RISK_PER_TRADE_PERCENT", "2"))
         
+        # === Advanced Optimization Settings ===
+        self.OPTIMIZATION_CONFIG = {
+            'ENABLED': True,
+            'OPTIMIZATION_INTERVAL': 100,  # Re-optimize every 100 trades
+            'BAYESIAN_OPTIMIZATION': True,
+            'N_CALLS': 50,
+            'N_RANDOM_STARTS': 10,
+            'ROLLING_WINDOW_SIZE': 500,
+            'ROLLING_STEP_SIZE': 100
+        }
+
+        # === Advanced Factors Settings ===
+        self.ADVANCED_FACTORS = {
+            'ENABLED': True,
+            'VWAP_SLOPE_PERIOD': 20,
+            'ORDER_FLOW_DEPTH': 10,
+            'SENTIMENT_ANALYSIS': False,  # Integrate with external API
+            'MARKET_MICROSTRUCTURE': True
+        }
+
+        # === Advanced Risk Management Settings ===
+        self.RISK_MANAGEMENT = {
+            'VAR_ENABLED': True,
+            'VAR_CONFIDENCE_LEVEL': 0.95,
+            'VAR_THRESHOLD_PERCENT': 5.0,
+            'DYNAMIC_STOP_LOSS': True,
+            'TRAILING_STOP_ENABLED': True,
+            'PARTIAL_TAKE_PROFIT_ENABLED': True,
+            'PARTIAL_TP_LEVELS': 3
+        }
+
+        # === Multi-Timeframe Settings ===
+        self.MULTI_TIMEFRAME = {
+            'ENABLED': True,
+            'CONFIRMATION_TIMEFRAMES': ['1m', '5m', '15m'],
+            'MIN_CONFIRMATIONS': 2
+        }
+
+        # === Execution Settings ===
+        self.EXECUTION = {
+            'SMART_ORDER_ROUTING': False,  # For multiple exchanges
+            'MARKET_MAKING': False,
+            'MIN_SPREAD_PERCENT': 0.1,
+            'MAX_SLIPPAGE_PERCENT': 0.5
+        }
+
+        # === UI Settings ===
+        self.UI_CONFIG = {
+            'REAL_TIME_SCORE_CHART': True,
+            'FACTOR_HEATMAP': True,
+            'RISK_DASHBOARD': True,
+            'ALERTS_ENABLED': True,
+            'PERFORMANCE_METRICS': True
+        }
+
+        # === Derived Advanced Settings ===
+        # Optimization
+        self.OPTIMIZATION_ENABLED = self.OPTIMIZATION_CONFIG['ENABLED']
+        self.OPTIMIZATION_INTERVAL = self.OPTIMIZATION_CONFIG['OPTIMIZATION_INTERVAL']
+        # Advanced Factors
+        self.VWAP_SLOPE_PERIOD = self.ADVANCED_FACTORS['VWAP_SLOPE_PERIOD']
+        self.ORDER_FLOW_DEPTH = self.ADVANCED_FACTORS['ORDER_FLOW_DEPTH']
+        # Risk Management
+        self.VAR_ENABLED = self.RISK_MANAGEMENT['VAR_ENABLED']
+        self.VAR_CONFIDENCE_LEVEL = self.RISK_MANAGEMENT['VAR_CONFIDENCE_LEVEL']
+        self.DYNAMIC_STOP_LOSS = self.RISK_MANAGEMENT['DYNAMIC_STOP_LOSS']
+        self.TRAILING_STOP_ENABLED = self.RISK_MANAGEMENT['TRAILING_STOP_ENABLED']
+        self.PARTIAL_TAKE_PROFIT_ENABLED = self.RISK_MANAGEMENT['PARTIAL_TAKE_PROFIT_ENABLED']
+        self.PARTIAL_TP_LEVELS = self.RISK_MANAGEMENT['PARTIAL_TP_LEVELS']
+        # Multi-Timeframe
+        self.MULTI_TIMEFRAME_CONFIRMATIONS = self.MULTI_TIMEFRAME['ENABLED']
+        self.CONFIRMATION_TIMEFRAMES = self.MULTI_TIMEFRAME['CONFIRMATION_TIMEFRAMES']
+        self.MIN_CONFIRMATIONS = self.MULTI_TIMEFRAME['MIN_CONFIRMATIONS']
+
         # === PERFORMANCE ===
         self.REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "10"))
         self.CACHE_TTL = {

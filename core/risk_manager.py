@@ -31,6 +31,10 @@ class RiskManager:
         self.trade_history = []
         self.drawdown_history = []
         
+        # Value at Risk
+        self.var_history = []
+        self.current_var = Decimal('0')
+        
         logger.info("Risk Manager inicializado")
     
     def calculate_position_size(
@@ -38,7 +42,8 @@ class RiskManager:
         capital: Decimal,
         entry_price: Decimal,
         stop_loss: Decimal,
-        risk_per_trade: Decimal = None
+        risk_per_trade: Decimal = None,
+        var_adjusted: bool = True
     ) -> Dict[str, Any]:
         """
         Calcula tamanho da posição usando Kelly Criterion modificada.
@@ -48,6 +53,7 @@ class RiskManager:
             entry_price: Preço de entrada
             stop_loss: Preço de stop loss
             risk_per_trade: Percentual de risco por trade
+            var_adjusted: Se True, ajusta pelo Value at Risk
             
         Returns:
             Dict com informações da posição
@@ -96,6 +102,12 @@ class RiskManager:
                     kelly_position = max(Decimal('0'), kelly_optimal * kelly_fraction)
                     base_quantity = base_quantity * kelly_position
             
+            # Ajustar pelo Value at Risk se habilitado
+            if var_adjusted and self.trade_history:
+                var_adjustment = self.get_var_adjustment_factor(capital)
+                base_quantity = base_quantity * var_adjustment
+                logger.info(f"💰 Ajuste por VaR: {var_adjustment:.2f}")
+            
             # Limitar a porcentagem máxima do capital
             max_position_value = capital * (self.config.MAX_POSITION_SIZE_PERCENT / Decimal('100'))
             max_quantity = max_position_value / entry_price
@@ -130,7 +142,8 @@ class RiskManager:
                 'quantity': quantity,
                 'position_value': position_value,
                 'risk_amount': risk_amount,
-                'risk_percent': (risk_amount / capital) * Decimal('100')
+                'risk_percent': (risk_amount / capital) * Decimal('100'),
+                'var_adjusted': var_adjusted
             }
             
         except Exception as e:
@@ -141,12 +154,81 @@ class RiskManager:
                 'quantity': Decimal('0')
             }
     
+    def get_var_adjustment_factor(self, capital: Decimal, confidence_level: float = 0.95) -> Decimal:
+        """
+        Calcula fator de ajuste baseado no Value at Risk.
+        
+        Args:
+            capital: Capital atual
+            confidence_level: Nível de confiança para VaR
+            
+        Returns:
+            Fator de ajuste (0-1)
+        """
+        if len(self.trade_history) < 10:
+            return Decimal('1')
+        
+        try:
+            # Calcular retornos históricos
+            returns = []
+            for i in range(1, len(self.trade_history)):
+                prev = self.trade_history[i-1].get('balance_after', Decimal('0'))
+                curr = self.trade_history[i].get('balance_after', Decimal('0'))
+                
+                if prev > Decimal('0'):
+                    ret = float((curr - prev) / prev)
+                    returns.append(ret)
+            
+            if len(returns) < 10:
+                return Decimal('1')
+            
+            # Calcular VaR histórico
+            returns_array = np.array(returns)
+            var_percentile = np.percentile(returns_array, (1 - confidence_level) * 100)
+            
+            # Valor absoluto do VaR
+            var_abs = abs(float(capital) * var_percentile)
+            var_ratio = var_abs / float(capital)
+            
+            # Ajustar tamanho da posição baseado no VaR
+            if var_ratio > 0.05:  # VaR > 5%
+                adjustment = Decimal('0.5')
+            elif var_ratio > 0.03:  # VaR > 3%
+                adjustment = Decimal('0.7')
+            elif var_ratio > 0.02:  # VaR > 2%
+                adjustment = Decimal('0.8')
+            else:
+                adjustment = Decimal('1')
+            
+            # Atualizar histórico
+            self.var_history.append({
+                'timestamp': datetime.now().isoformat(),
+                'var_percent': var_ratio * 100,
+                'adjustment_factor': float(adjustment),
+                'confidence_level': confidence_level
+            })
+            
+            # Manter histórico limitado
+            if len(self.var_history) > 100:
+                self.var_history = self.var_history[-100:]
+            
+            self.current_var = Decimal(str(var_ratio * 100))
+            
+            logger.debug(f"📊 VaR calculado: {var_ratio:.2%}, Ajuste: {adjustment}")
+            
+            return adjustment
+            
+        except Exception as e:
+            logger.error(f"Erro no cálculo do VaR: {e}")
+            return Decimal('1')
+    
     def calculate_dynamic_stop_loss(
         self,
         entry_price: Decimal,
         atr: Decimal,
         side: str,
-        multiplier: Decimal = None
+        multiplier: Decimal = None,
+        volatility_adjusted: bool = True
     ) -> Decimal:
         """
         Calcula stop loss dinâmico baseado em ATR.
@@ -156,12 +238,21 @@ class RiskManager:
             atr: Average True Range atual
             side: 'BUY' ou 'SELL'
             multiplier: Multiplicador do ATR
+            volatility_adjusted: Se True, ajusta pela volatilidade
             
         Returns:
             Preço do stop loss
         """
         if multiplier is None:
             multiplier = self.config.STOP_LOSS_ATR_MULTIPLIER
+        
+        # Ajustar pela volatilidade se habilitado
+        if volatility_adjusted and atr > Decimal('0'):
+            volatility_ratio = atr / entry_price
+            if volatility_ratio > Decimal('0.02'):  # Alta volatilidade (>2%)
+                multiplier = multiplier * Decimal('1.5')
+            elif volatility_ratio < Decimal('0.005'):  # Baixa volatilidade (<0.5%)
+                multiplier = multiplier * Decimal('0.7')
         
         atr_distance = atr * multiplier
         
@@ -176,35 +267,78 @@ class RiskManager:
         
         return stop_loss
     
-    def calculate_take_profit(
+    def calculate_trailing_stop(
         self,
         entry_price: Decimal,
-        stop_loss: Decimal,
-        risk_reward_ratio: Decimal = None
+        current_price: Decimal,
+        highest_price: Decimal,
+        atr: Decimal,
+        side: str,
+        multiplier: Decimal = Decimal('2.5')
     ) -> Decimal:
         """
-        Calcula take profit baseado em risk/reward ratio.
+        Calcula trailing stop dinâmico.
         
         Args:
             entry_price: Preço de entrada
-            stop_loss: Preço de stop loss
-            risk_reward_ratio: Ratio desejado (padrão: 1.5)
+            current_price: Preço atual
+            highest_price: Preço mais alto atingido
+            atr: Average True Range
+            side: 'BUY' ou 'SELL'
+            multiplier: Multiplicador do ATR
             
         Returns:
-            Preço do take profit
+            Preço do trailing stop
         """
-        if risk_reward_ratio is None:
-            risk_reward_ratio = Decimal('1.5')
+        if side == 'BUY':
+            # Trailing stop = preço mais alto - (ATR * multiplicador)
+            trailing_stop = highest_price - (atr * multiplier)
+            
+            # Garantir que o trailing stop nunca desça
+            min_stop_loss = entry_price * Decimal('0.99')  # Mínimo 1% abaixo da entrada
+            trailing_stop = max(trailing_stop, min_stop_loss)
+            
+            # Garantir que está abaixo do preço atual
+            trailing_stop = min(trailing_stop, current_price * Decimal('0.995'))
+            
+        else:  # SELL (short)
+            # Para short: trailing stop = preço mais baixo + (ATR * multiplicador)
+            trailing_stop = highest_price + (atr * multiplier)
+            
+            # Garantir que o trailing stop nunca suba
+            max_stop_loss = entry_price * Decimal('1.01')  # Máximo 1% acima da entrada
+            trailing_stop = min(trailing_stop, max_stop_loss)
+            
+            # Garantir que está acima do preço atual
+            trailing_stop = max(trailing_stop, current_price * Decimal('1.005'))
         
-        risk = abs(entry_price - stop_loss)
-        reward = risk * risk_reward_ratio
+        return trailing_stop
+    
+    def calculate_partial_exit_levels(
+        self,
+        entry_price: Decimal,
+        atr: Decimal,
+        num_levels: int = 3
+    ) -> List[Decimal]:
+        """
+        Calcula níveis de saída parcial.
         
-        if entry_price > stop_loss:  # Compra
-            take_profit = entry_price + reward
-        else:  # Venda
-            take_profit = entry_price - reward
+        Args:
+            entry_price: Preço de entrada
+            atr: Average True Range
+            num_levels: Número de níveis de saída
+            
+        Returns:
+            Lista de preços para saída parcial
+        """
+        levels = []
+        for i in range(1, num_levels + 1):
+            # Cada nível aumenta o take profit
+            tp_multiplier = self.config.TAKE_PROFIT_ATR_MULTIPLIER * (i / num_levels)
+            tp_price = entry_price * (1 + tp_multiplier * float(atr / entry_price))
+            levels.append(Decimal(str(tp_price)))
         
-        return take_profit
+        return levels
     
     def check_trading_limits(
         self,
@@ -212,7 +346,8 @@ class RiskManager:
         daily_trades: int,
         consecutive_losses: int,
         daily_pnl: Decimal,
-        current_capital: Decimal
+        current_capital: Decimal,
+        var_threshold: Decimal = Decimal('0.05')
     ) -> Tuple[bool, str]:
         """
         Verifica se pode realizar mais trades baseado em limites.
@@ -239,6 +374,14 @@ class RiskManager:
         
         if current_drawdown >= self.config.MAX_DAILY_LOSS_PERCENT:
             return False, f"Drawdown excessivo: {current_drawdown:.1f}%"
+        
+        # Verificar Value at Risk
+        if self.current_var > var_threshold * Decimal('100'):  # Converter para percentual
+            return False, f"VaR excessivo: {self.current_var:.1f}%"
+        
+        # Verificar se está em perda significativa
+        if self.total_trades >= 10 and self.get_win_rate() < 40:
+            return False, f"Win rate muito baixo: {self.get_win_rate():.1f}%"
         
         return True, "Limites OK"
     
@@ -303,6 +446,43 @@ class RiskManager:
         
         return Decimal('0')
     
+    def get_var_adjusted_capital(self, capital: Decimal, confidence_level: float = 0.95) -> Decimal:
+        """
+        Retorna capital disponível ajustado pelo VaR.
+        
+        Args:
+            capital: Capital total
+            confidence_level: Nível de confiança
+            
+        Returns:
+            Capital ajustado pelo risco
+        """
+        if not self.trade_history:
+            return capital
+        
+        # Calcular retornos recentes (últimos 30 dias)
+        recent_returns = []
+        for trade in self.trade_history[-30:]:
+            if 'return_percent' in trade:
+                recent_returns.append(trade['return_percent'])
+        
+        if len(recent_returns) < 10:
+            return capital
+        
+        # Calcular VaR
+        var_amount = self.calculate_var_amount(capital, recent_returns, confidence_level)
+        
+        # Reduzir capital disponível pelo VaR
+        adjusted_capital = capital - var_amount
+        
+        # Garantir mínimo de 50% do capital
+        min_capital = capital * Decimal('0.5')
+        adjusted_capital = max(adjusted_capital, min_capital)
+        
+        logger.info(f"💰 Capital ajustado por VaR: ${adjusted_capital:.2f} (Original: ${capital:.2f})")
+        
+        return adjusted_capital
+    
     def update_trade_result(
         self,
         trade_result: Dict[str, Any]
@@ -363,7 +543,11 @@ class RiskManager:
             'current_drawdown_percent': float(self.current_drawdown),
             'max_drawdown_percent': float(self.max_drawdown),
             'sharpe_ratio': self.calculate_sharpe_ratio(),
-            'profit_factor': self.calculate_profit_factor()
+            'profit_factor': self.calculate_profit_factor(),
+            'current_var_percent': float(self.current_var),
+            'var_adjusted_capital': float(self.get_var_adjusted_capital(
+                Decimal(str(self.config.INITIAL_CAPITAL))
+            ))
         }
     
     def calculate_sharpe_ratio(self, risk_free_rate: Decimal = Decimal('0.02')) -> float:
@@ -420,6 +604,10 @@ class RiskManager:
         if self.current_drawdown >= self.config.MAX_DAILY_LOSS_PERCENT:
             return True, f"Drawdown excessivo: {self.current_drawdown:.1f}%"
         
+        # Verificar Value at Risk
+        if self.current_var > Decimal('5'):  # VaR > 5%
+            return True, f"VaR excessivo: {self.current_var:.1f}%"
+        
         # Verificar se está em perda significativa
         if self.total_trades >= 10 and self.get_win_rate() < 40:
             return True, f"Win rate muito baixo: {self.get_win_rate():.1f}%"
@@ -452,5 +640,11 @@ class RiskManager:
             recommendation['risk_level'] = 'VERY_HIGH'
             recommendation['position_size_multiplier'] = 0.5
             recommendation['suggested_risk_per_trade'] = float(self.config.RISK_PER_TRADE_PERCENT) * 0.3
+        
+        # Reduzir risco se VaR alto
+        if self.current_var > Decimal('3'):
+            recommendation['risk_level'] = 'HIGH'
+            recommendation['position_size_multiplier'] *= 0.7
+            recommendation['suggested_risk_per_trade'] = float(self.config.RISK_PER_TRADE_PERCENT) * 0.6
         
         return recommendation
